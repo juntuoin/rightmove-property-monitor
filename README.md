@@ -1,4 +1,4 @@
-# Rightmove Property Monitor — New Listings & Price Drop Alerts
+# Rightmove Property Monitor — 新房源与降价提醒
 
 > **当前状态（2026-11-28，验收通过）：已上 Console（heralded_variety，
 > Actor `oziyc6hE8fHyFJFxA`），14 个构建、29 次运行；构建 0.0.14 为
@@ -8,7 +8,7 @@
 > 无单价。代码在 GitHub 私有库 `juntuoin/rightmove-property-monitor`。
 > 本 README 对应构建 0.0.14。
 
-## 1. Overview
+## 1. 概述
 
 盯住英国 Rightmove 上一个目标区域的在售房源，返回当前挂牌价、房型、
 卧浴与链接，并在有新房源上架或挂牌价变化时提醒你——降价提醒就是
@@ -19,14 +19,14 @@
 `originalPrice` 恒为 null——第十一轮补跑证明详情页没有任何价格历史
 数据源（见 §7），这不是抓取失败，是定稿行为。
 
-## 2. Why Use This Actor
+## 2. 为什么使用本 Actor
 
 - 英国买房人：在目标区域（如 London）盯着合预算的房子，第一时间知道新上房源与降价，不用每天刷站。
 - 房产投资者 / buy-to-let 房东：跟踪一片区域的挂牌价走势，降价房源出现时立刻收到提醒，好去谈价。
 - 房产中介 / 买方代理：帮客户盯着指定区域的新房源，把新上房源与变价自动推到工作群或邮箱。
 - 搬家 / 换房家庭：只关心某几个区域的 3 卧房源，设好筛选后只收符合条件的房源提醒，不被无关房源打扰。
 
-## 3. Input Parameters
+## 3. 输入参数
 
 必填二选一：`location` 或 `locationIdentifier`（给一个即可；两个都给
 时 `locationIdentifier` 赢；schema 里 `required` 为空）。其余全是选填。
@@ -54,7 +54,7 @@
 | `telegramBotToken` | string | Telegram 机器人 token（来自 @BotFather）；需配 `telegramChatId` | — |
 | `telegramChatId` | string | Telegram 接收方 chat ID（频道、群组或用户 ID） | — |
 
-## 4. Example Input
+## 4. 输入示例
 
 仓库里的 `test-input.json`（验收试跑用的同一份输入，试跑时把
 `maxItems` 降到 5）：
@@ -79,13 +79,13 @@
 }
 ```
 
-## 5. Output
+## 5. 输出
 
 **去向：** Apify dataset。运行中逐条推送（`pushed <id>`），跑完在
 Dataset 里下载 JSON / CSV，或经 API 取。输出 18 个字段，`id` 第一列；
 每行是搜索页上的一条房源。
 
-**Record envelope：** 必填字段（正常跑下来一定有值）是 `id`、
+**记录结构：** 必填字段（正常跑下来一定有值）是 `id`、
 `currency`、`listingUrl`、`images`、`priceHistory`、`scrapedAt`；其余
 12 个字段 key 恒在、值可能为 null 或空（见 §6，下游一律 null-check）。
 幂等键是 **`id`**（站方 property id，字符串）：同一轮内按 `id` 去重
@@ -126,7 +126,7 @@ ISO 8601）。其余字段均为该条记录的真实值：价格、地址、房
 与原站逐条核对；`sizeSqft` / `tenure` / `soldPrice` / `description`
 在该条记录里为空——搜索页 payload 未提供（见 §7）。
 
-## 6. Field reference
+## 6. 字段参考
 
 本输出没有嵌套对象字段；`images` 是字符串数组，`priceHistory` 是
 数组（list-only 下恒为空）。"必填"指正常跑下来一定有值，"选填"指
@@ -135,7 +135,7 @@ key 恒在、值可能为 null 或空数组。
 | 字段 | 必填 / 选填 | 说明 |
 |---|---|---|
 | `id` | 必填 | 站方 property id（字符串），去重与增量的锚点 |
-| `title` | 选填（通常有值） | display address；Rightmove 卡片标题就是地址，站上没有单独的 title 字段 |
+| `title` | 选填（通常有值） | 展示地址；Rightmove 卡片标题就是地址，站上没有单独的 title 字段 |
 | `price` | 选填（通常有值） | 挂牌价，GBP 数字；POA（价格面议）时为 null |
 | `currency` | 必填 | 恒为 `GBP`（只做英国在售） |
 | `originalPrice` | 选填 | 恒为 null——没有价格历史可推导（list-only，见 §7） |
@@ -144,7 +144,7 @@ key 恒在、值可能为 null 或空数组。
 | `bathrooms` | 选填 | 浴室数，整数 |
 | `sizeSqft` | 选填 | 面积（平方英尺）；搜索页常不给（原站写 Ask agent 时为空） |
 | `tenure` | 选填 | 如 Freehold / Leasehold；搜索页常不给 |
-| `location` | 选填（通常有值） | 与 `title` 相同（display address） |
+| `location` | 选填（通常有值） | 与 `title` 相同（展示地址） |
 | `listingUrl` | 必填 | `https://www.rightmove.co.uk/properties/<id>` |
 | `imageUrl` | 选填 | `images` 首条；无图时为 null |
 | `images` | 必填 | 图片 URL 字符串数组；可为空数组 |
@@ -153,7 +153,7 @@ key 恒在、值可能为 null 或空数组。
 | `description` | 选填 | 房源描述；搜索页常不给，通常为 null |
 | `scrapedAt` | 必填 | 本轮抓取时间的 UTC ISO 8601，如 `2026-11-28T…Z` |
 
-## 7. Data guarantees & handling
+## 7. 数据保证与处理
 
 - **尽力提取，不编数据：** 字段以搜索页 `__NEXT_DATA__` 的
   `props.pageProps.searchResults.properties` 为准（每页 24 条）；
@@ -194,7 +194,7 @@ key 恒在、值可能为 null 或空数组。
     不要直接调 `/api/_search`。住宅代理失败时不用重建：输入
     `apifyProxyGroups` 改成 `["UNBLOCKER"]` 再跑。
 
-## 8. How to Run on Apify
+## 8. 如何在 Apify 上运行
 
 1. **打开 Actor：** Apify Console → Rightmove Property Monitor（Actor
    `oziyc6hE8fHyFJFxA`）→ 点 Start / Try it。
@@ -215,7 +215,7 @@ key 恒在、值可能为 null 或空数组。
    直接调 API 取。`priceHistory` 恒为 `[]`、`originalPrice` 恒为
    null——预期内，不是失败。
 
-## 9. Scheduling & Automation
+## 9. 定时与自动化
 
 - **定时：** Console → Schedules → Create schedule → 选本 Actor →
   Cron（如每天 09:00）→ 填好保存的输入 → Save。定时跑建议把
@@ -239,7 +239,7 @@ key 恒在、值可能为 null 或空数组。
   发；各渠道独立，通知失败不影响主流程；`resetState` 开一次即清空
   重记。
 
-## 10. Performance
+## 10. 性能
 
 | 规模 | 条数 | 耗时 | 费用 | 口径 |
 |---|---|---|---|---|
@@ -251,7 +251,7 @@ key 恒在、值可能为 null 或空数组。
 薄——线性外推是保守上限，实际值偏向边际速率一档。Run 超时 300 秒按
 边际速率够用。费用按平台实际账单为准，上表为实测与推算。
 
-## 11. Compliance & Ethics
+## 11. 合规与伦理
 
 - **只采公开数据：** Rightmove 公开搜索页，不登录、不绕过账号墙，不
   碰任何需要身份验证的内容。
@@ -263,7 +263,7 @@ key 恒在、值可能为 null 或空数组。
 - **反滥用：** 默认请求延迟 300 毫秒、每页轮询有上限；不要用高频大
   并发刷站；`maxItems` 按需设，不要全站拉取。
 
-## 12. Support
+## 12. 支持
 
 有问题去 GitHub 仓库 Issues tab（`juntuoin/rightmove-property-monitor`
 → Issues）提问，附上已脱敏的输入（去掉 webhook URL、bot token、
