@@ -93,9 +93,9 @@ verified identical to the fresh AWS clone of HEAD before editing.
 
 **Tests:** no code changed; full suite re-run to confirm no
 regression — **107 passed** locally (`/tmp/rm-venv`, unittest) and
-**107 passed** on AWS (fresh clone working copy, venv TBD — see
-push note below). Pushed to GitHub as <SHA> (HEAD ffdc42b -> <SHA>,
-verified via `git ls-remote`).
+**107 passed** on AWS (`/tmp/rea-probe-venv`, md5-verified copies).
+Pushed to GitHub as 6908ca5 (HEAD ffdc42b -> 6908ca5, verified via
+`git ls-remote`).
 
 ## Round 13 — docs-only: README banner + How section, memory/timeout alignment, icon + store Description (2026-11-28)
 
