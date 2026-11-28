@@ -7,6 +7,121 @@ Full-Actor development, workflow stages 0–6 only. Local code:
 no Console import, no build, no publish, no Monetization, no pricing,
 no paid platform trial run.
 
+## Round 11 — structure line slimmed to ≤300 chars; detail-page response sniffing added (2026-11-28)
+
+**Why this round exists:** the round-10 re-trial (build 0.0.10) DID
+log the `page-structure` line, but the platform truncates over-long
+log lines (`[line-too-long]`): `contains={…}` only showed its first
+few keys before being cut, and the scripts list was cut mid-list at
+23+ entries. What survived intact: `json_ld_types` is `[]` on every
+page; every fully-visible largest entry is `not-json` (largest inline
+script ~80–120 KB of JS code, not JSON); the only JSON script is the
+tiny `__LOADABLE_REQUIRED_CHUNKS__`. Under the round-9 four-way read,
+"large JSON blob carries history" and "JSON-LD only" are now excluded;
+"history only in DOM text" vs "no history at all" is still open — and
+`contains` is the evidence that decides it, so losing `contains` to
+truncation is exactly the wrong loss.
+
+**Task 1 — log slimming (done, `src/main.py::_format_detail_structure_log`):**
+the script list is gone entirely (the returned dict still holds the
+full 50-entry inventory for tests; only the line changed). New line:
+`detail <id>: page-structure n=<script count> ld=[<JSON-LD @types>] big=<len>/<kind>[:keys],… contains={<all 10 markers>}` —
+`n=` is the script count, `ld=` the JSON-LD types, `big=` the 3
+largest inline scripts as length/kind (`obj` = JSON object,
+`arr` = JSON array, `js` = not JSON; the dict keeps the full words),
+top keys only when the blob is JSON (first 5 per entry), and the FULL
+contains dict (`,`-separated, `true`/`false`). A budget enforcer
+keeps the line within 300 chars, trimming lowest-priority evidence
+first: largest keys (last entry first — the first entry's keys are
+the most likely carrier), then extra JSON-LD types (capped to the
+first + `+N`), then the smallest largest-scripts; `contains` is never
+trimmed. Measured: empty page 248, round-10 fixture 297 (all keys of
+the largest blob survive; the second entry's `@type` key is trimmed
+— it duplicates `ld=[…]`), 60-script page 249, realistic 23-script
+page with 120 KB blobs 276, synthetic worst case (2 ld types + long
+keys + all-false markers) 292. No parse logic touched:
+`diagnose_detail_page_structure` returns the same dict shape, and
+the parser still reads `__NEXT_DATA__` only.
+
+**Task 2 — detail-page data-source assessment + sniffing (done, feasible and implemented):**
+grep-verified: this codebase has NO response listener anywhere
+(99acres has `_on_response`; Rightmove never did) — so the
+React-shell question, "does the data arrive over a later API
+request?", has never been observed. It is feasible because the
+detail load already runs on a real Playwright `page` object
+(`run_browser` → `_load_detail` → `_load_real_page` on the same
+page the search used), so a `page.on("response", …)` listener can
+be attached with no new page, no new navigation, and no budget
+change: the handler is sync and records only URL + content-type
+(JSON only, capped at 500 responses/run); after each detail load,
+`_log_sniffed_responses` reads the new responses' bodies async
+and logs one compact line each —
+`detail <id>: api-response <host+path> keys=[…]` (object),
+`… array n=N keys=[…]` (array), `… not-json` / `… body>1MB` /
+`… unreadable` for the failure shapes — plus
+`detail <id>: api-response none` when a load made no JSON request
+at all (that absence is itself evidence). Per detail at most 10
+responses are logged, bodies over 1 MB are not parsed, and no body,
+price, or personal data is ever stored. Switch: input
+`sniffDetailResponses`, boolean, default true (added to
+`.actor/input_schema.json`; no array default anywhere, schema
+contract test still passes). The listener is gated by a flag, not
+`page.off`, so a missing/renamed detach API can never break the
+run; it only records during the detail stage (search traffic is not
+sniffed). Wiring test pins that `_enrich_details_and_push` itself
+logs no `api-response` line — the sniffer lives in `run_browser`
+only. **NOT concluded:** nothing here says "the data is in an API"
+or "the history is only in the DOM" — the sniffer only collects the
+observation the next trial needs; the verdict waits for its lines.
+
+**Task 3 — `LeakWarning: geoip` on the York (UNBLOCKER) run (confirmed, no change):**
+`_camoufox_launch_kwargs` sets `"geoip": not _is_unblocker_proxy(proxy)`
+(`src/main.py`, ~546–552): geoip is False on Unblocker BY DESIGN —
+its TLS-terminating proxy re-signs with its own CA, so the
+launch-time geo-IP check dies with SSLError and the browser never
+starts. Camoufox warns whenever a proxy is used without geoip; it
+is a generic recommendation, not an error, and the York run was
+unaffected (Succeeded, 10 rows). Do NOT "fix" it by turning geoip
+on for Unblocker — that would break the launch. Pinned by the
+existing `TestLaunchKwargs.test_unblocker_geoip_off`.
+
+**Tests:** 179/179 local (`/tmp/rm-venv`, pytest + unittest both
+green) — 166 carried over + 13 new (`TestDetailResponseSniffingRound11`:
+JSON body summary object/array/non-JSON + 10-key cap, URL shortening
++ query strip, `api-response` line shapes, `none` case, 10-per-detail
+cap, `body>1MB` / `unreadable` / `not-json` shapes, broken-response
+never raises, schema switch exists/default-true/boolean; structure
+tests updated, not weakened: the 60-script page still caps the dict
+at 50 but the line now carries `n=60` and no script src at all;
+the round-9 prefix-counting test still counts exactly one
+non-structure `detail 10000000:` line; the fixture line is ≤300
+with all contains keys and the largest blob's keys on it; the
+budget enforcer is pinned at two levels — moderate case trims keys
+then the extra ld type (`+1]`), extreme case drops the smallest
+largest entry; a not-JSON blob contributes length + kind only, no
+key names leak). One pre-existing round-10 test was updated (not
+weakened): `scripts=3` → `n=3` in the line assertion (same count,
+new label). Schemas: one new optional boolean input
+(`sniffDetailResponses`, default true); output schema untouched.
+
+**Evidence guide for the next trial — read one detail's two lines like this:**
+
+| Line shows | It means | Next fix |
+|---|---|---|
+| `page-structure … big=<len>/obj:<keys incl. a history-shaped list>` | The carrier is that blob; the tag is gone but the data is still structured on the page | Parse that blob by its observed top-level keys (named from the log, not guessed) |
+| `api-response <host+path> keys=[…]` with listing/history-shaped keys | The detail data arrives over a later API request, not in the HTML | Next round names that endpoint from the log and reads it (via the page's own request path, not a guessed fetch) |
+| `api-response none` + `contains reduced on=true / added on=true`, no blob, no JSON-LD | No API traffic behind the detail page; history exists only as visible date lines | DOM-text extraction of at most the two dates (first-listed / last-reduced), or list-only if that is not worth it |
+| `api-response none` + all `contains` false (except `application/ld+json` absent too) | The page carries no price history in any observable carrier | **priceHistory is unobtainable on this site as served** — write it into the report and switch the Actor to list-only (drop detail enrichment) or another data source; do not invent one |
+
+**Next trial (coordinator):** rebuild + one minimal run, one city,
+maxItems 5 (user tightened trial sizes 2026-11-28 18:56: housing
+10→5), `fetchDetails` on, `sniffDetailResponses` on (default).
+Read, per detail: the `page-structure` line (must be whole — no
+`[line-too-long]` anywhere) and the `api-response` line(s) right
+after the detail load. No code change in this round may be judged
+from local evidence — the sniffer has never run against the live
+site.
+
 ## What was built (stages 0–6)
 
 - Stage 0 — business problem: UK for-sale listing-price & price-drop

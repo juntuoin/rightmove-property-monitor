@@ -32,12 +32,16 @@ from src.main import (  # noqa: E402
     _failed_detail_diagnosis,
     _format_detail_log,
     _format_detail_structure_log,
+    _format_sniffed_response_log,
     _is_real_detail_page,
     _is_real_page,
     _is_unblocker_proxy,
     _load_real_page,
+    _log_sniffed_responses,
     _normalize_typeahead_query,
     _parse_typeahead_body,
+    _sniffed_response_url,
+    _summarize_json_body,
     _TypeaheadFailure,
     apply_proxy_defaults,
     build_search_url,
@@ -2127,7 +2131,8 @@ class TestDetailEvidenceRound9(unittest.TestCase):
         # (this fixture page has no <script> tags at all).
         structure_lines = [l for l in logs if "page-structure" in l]
         self.assertEqual(len(structure_lines), 1)
-        self.assertIn("scripts=0", structure_lines[0])
+        self.assertIn("n=0", structure_lines[0])
+        self.assertLessEqual(len(structure_lines[0]), 300)
         self.assertIn("priceHistory=false", structure_lines[0])
         line = detail_lines[0]
         self.assertIn("detail_no_next_data", line)
@@ -2331,6 +2336,12 @@ class TestDetailPageStructureRound10(unittest.TestCase):
         self.assertFalse(any(structure["contains"].values()))
         self.assertIn("page-structure", _format_detail_structure_log(
             "1", structure))
+        line = _format_detail_structure_log("1", structure)
+        self.assertLessEqual(len(line), 300)
+        # The full contains dict is on the line even for an empty
+        # page — every marker key, all false.
+        for key in structure["contains"]:
+            self.assertIn(f"{key}=false", line)
 
     def test_009_shape_page_inventory(self):
         structure = diagnose_detail_page_structure(self.RM_STRUCTURE_HTML)
@@ -2354,10 +2365,22 @@ class TestDetailPageStructureRound10(unittest.TestCase):
         self.assertIn("someState", largest["json_top_keys"])
         line = _format_detail_structure_log("12345678", structure)
         self.assertIn("detail 12345678: page-structure", line)
-        self.assertIn("scripts=3", line)
+        self.assertIn("n=3", line)
+        self.assertNotIn("scripts=", line)
         self.assertIn("RealEstateListing", line)
         self.assertIn("priceHistory=true", line)
         self.assertIn("soldPrice=false", line)
+        # Round 11: the compact line fits the platform log — the
+        # whole line, contains included, survives truncation.
+        self.assertLessEqual(len(line), 300)
+        # The largest (JSON) blob's top keys are on the line — the
+        # carrier evidence. The second entry's "@type" key may be
+        # trimmed by the budget enforcer (it duplicates ld=[...]).
+        self.assertIn("someState", line)
+        self.assertIn("otherState", line)
+        # Every contains marker key is on the line, true or false.
+        for key in structure["contains"]:
+            self.assertIn(f"{key}=", line)
 
     def test_json_ld_graph_and_list_forms(self):
         html = (
@@ -2392,7 +2415,104 @@ class TestDetailPageStructureRound10(unittest.TestCase):
         self.assertEqual(structure["script_count"], 60)
         self.assertEqual(len(structure["scripts"]), 50)
         line = _format_detail_structure_log("1", structure)
-        self.assertEqual(line.count("/s"), 30)
+        # Round 11: the line no longer lists scripts at all — only
+        # the count — so no script src can appear on it, and the
+        # whole line still fits the platform log.
+        self.assertIn("n=60", line)
+        self.assertEqual(line.count("/s"), 0)
+        self.assertLessEqual(len(line), 300)
+
+    def test_structure_line_budget_enforcer_trims_lowest_priority(self):
+        # Moderate worst case: 2 JSON-LD types, 3 large inline
+        # scripts with long top keys, all contains markers false.
+        # The line must fit 300 chars, the contains dict must stay
+        # complete, all 3 largest entries must stay — what gets
+        # trimmed is keys first, then the extra JSON-LD type.
+        structure = {
+            "script_count": 99,
+            "scripts": [],
+            "json_ld_types": ["RealEstateListing", "Offer"],
+            "largest_inline_scripts": [
+                {"length": 90000, "json_kind": "object",
+                 "json_top_keys": ["priceChangeHistory", "propertyData",
+                                   "someOtherLongKey"], "starts_with": ""},
+                {"length": 80000, "json_kind": "object",
+                 "json_top_keys": ["anotherKey", "moreKeys"],
+                 "starts_with": ""},
+                {"length": 50000, "json_kind": "not-json",
+                 "json_top_keys": [], "starts_with": ""},
+            ],
+            "contains": {key: False for key in (
+                "priceHistory", "priceChanges", "priceChangeHistory",
+                "soldPrice", "propertyData", "__next_f",
+                "application/ld+json", "price history", "reduced on",
+                "added on")},
+        }
+        line = _format_detail_structure_log("12345678", structure)
+        self.assertLessEqual(len(line), 300)
+        self.assertIn("n=99", line)
+        self.assertIn("90000/obj", line)
+        self.assertIn("80000/obj", line)
+        self.assertIn("50000/js", line)
+        # Keys were trimmed (neither entry's key names survive),
+        # and the second ld type is capped to "+1", not dropped
+        # silently — the reader can see something was cut.
+        self.assertNotIn("someOtherLongKey", line)
+        self.assertNotIn("anotherKey", line)
+        self.assertNotIn("Offer", line)
+        self.assertIn("+1]", line)
+        for key in structure["contains"]:
+            self.assertIn(f"{key}=false", line)
+
+    def test_structure_line_budget_enforcer_drops_smallest_largest(self):
+        # Extreme case: 6-digit lengths on top of the moderate
+        # case — after keys and the extra ld type are gone the
+        # line is still over budget, so the smallest largest
+        # entry is dropped (first entries survive).
+        structure = {
+            "script_count": 99,
+            "scripts": [],
+            "json_ld_types": ["RealEstateListing", "Offer"],
+            "largest_inline_scripts": [
+                {"length": 120000, "json_kind": "object",
+                 "json_top_keys": ["priceChangeHistory", "propertyData"],
+                 "starts_with": ""},
+                {"length": 80000, "json_kind": "object",
+                 "json_top_keys": ["anotherKey", "moreKeys"],
+                 "starts_with": ""},
+                {"length": 50000, "json_kind": "not-json",
+                 "json_top_keys": [], "starts_with": ""},
+            ],
+            "contains": {key: False for key in (
+                "priceHistory", "priceChanges", "priceChangeHistory",
+                "soldPrice", "propertyData", "__next_f",
+                "application/ld+json", "price history", "reduced on",
+                "added on")},
+        }
+        line = _format_detail_structure_log("12345678", structure)
+        self.assertLessEqual(len(line), 300)
+        self.assertIn("120000/obj", line)
+        self.assertIn("80000/obj", line)
+        self.assertNotIn("50000/js", line)
+        for key in structure["contains"]:
+            self.assertIn(f"{key}=false", line)
+
+    def test_structure_line_keys_only_when_json(self):
+        # A big NOT-JSON inline script must contribute length +
+        # kind only: no key names may leak onto the line, even
+        # when the script source literally contains a key-like
+        # word (the old format's starts_with is gone too).
+        html = ("<script>var someState = {priceHistory: []}; // "
+                + "x" * 5000 + "</script>")
+        structure = diagnose_detail_page_structure(html)
+        self.assertEqual(
+            structure["largest_inline_scripts"][0]["json_kind"],
+            "not-json")
+        line = _format_detail_structure_log("1", structure)
+        self.assertIn("/js", line)
+        self.assertNotIn("someState", line)
+        self.assertNotIn("keys=", line)
+        self.assertLessEqual(len(line), 300)
 
     def test_structure_does_not_change_parsing(self):
         # The fixture page literally contains "priceHistory" in an
@@ -2424,6 +2544,10 @@ class TestDetailPageStructureRound10(unittest.TestCase):
         self.assertGreater(struct_idx, detail_idx)
         self.assertIn("RealEstateListing", structure_lines[0])
         self.assertIn("priceHistory=true", structure_lines[0])
+        self.assertLessEqual(len(structure_lines[0]), 300)
+        # Round 11: the response sniffer lives in run_browser, not
+        # in _enrich_details_and_push — no api-response line here.
+        self.assertFalse([l for l in logs if "api-response" in l])
 
     def test_wiring_history_ok_logs_no_structure_line(self):
         async def load(item):
@@ -2441,6 +2565,131 @@ class TestDetailPageStructureRound10(unittest.TestCase):
         _pushed, logs, counts = self._run(_round8_items(1), load)
         self.assertEqual(counts["challenged"], 1)
         self.assertFalse([l for l in logs if "page-structure" in l])
+
+
+class TestDetailResponseSniffingRound11(unittest.TestCase):
+    """Round 11: detail-page response sniffing (diagnosis only).
+
+    The page is a React shell with no data JSON in the HTML, so
+    the data may arrive over a later network request. The sniffer
+    logs one compact line per JSON response (URL host+path +
+    top-level keys only) — no body, price, or personal data is
+    ever stored, and nothing sniffed feeds the parser. These
+    tests use fake response objects: the real listener lives in
+    run_browser, which unit tests cannot drive.
+    """
+
+    class _FakeResponse:
+        def __init__(self, url, body=None, body_error=None):
+            self.url = url
+            self._body = body
+            self._body_error = body_error
+
+        async def body(self):
+            if self._body_error is not None:
+                raise self._body_error
+            return self._body
+
+    def _run_log(self, responses):
+        logs: list[str] = []
+        asyncio.run(_log_sniffed_responses("12345678", responses,
+                                           logs.append))
+        return logs
+
+    def test_summarize_object_caps_keys(self):
+        body = json.dumps({f"k{i}": i for i in range(12)}).encode()
+        summary = _summarize_json_body(body)
+        self.assertEqual(summary["kind"], "object")
+        self.assertEqual(len(summary["keys"]), 10)
+        self.assertEqual(summary["keys"][0], "k0")
+        self.assertIsNone(summary["len"])
+
+    def test_summarize_array_uses_first_item_keys(self):
+        body = json.dumps([{"a": 1, "b": 2}, {"a": 3}]).encode()
+        summary = _summarize_json_body(body)
+        self.assertEqual(summary["kind"], "array")
+        self.assertEqual(summary["len"], 2)
+        self.assertEqual(summary["keys"], ["a", "b"])
+
+    def test_summarize_non_json_is_none(self):
+        self.assertIsNone(_summarize_json_body(b"<html>nope</html>"))
+        self.assertIsNone(_summarize_json_body(b"5"))
+        self.assertIsNone(_summarize_json_body(b""))
+
+    def test_sniffed_url_strips_query_and_caps(self):
+        url = ("https://api.rightmove.co.uk/api/_search?"
+               "locationIdentifier=REGION%5E87490&" + "x" * 200)
+        short = _sniffed_response_url(url)
+        self.assertTrue(short.startswith("api.rightmove.co.uk/api/_search"))
+        self.assertNotIn("locationIdentifier", short)
+        self.assertLessEqual(len(short), 120)
+
+    def test_format_object_and_array_lines(self):
+        line = _format_sniffed_response_log(
+            "1", "https://api.rightmove.co.uk/api/property/123",
+            {"kind": "object", "keys": ["propertyData"], "len": None})
+        self.assertEqual(
+            line, "detail 1: api-response "
+            "api.rightmove.co.uk/api/property/123 keys=['propertyData']")
+        line = _format_sniffed_response_log(
+            "1", "https://api.rightmove.co.uk/api/search",
+            {"kind": "array", "keys": ["id"], "len": 24})
+        self.assertIn("array n=24 keys=['id']", line)
+        self.assertEqual(
+            _format_sniffed_response_log("1", "https://x.co.uk/a", None),
+            "detail 1: api-response x.co.uk/a not-json")
+
+    def test_log_none_when_no_json_responses(self):
+        # Absence is evidence too: no API traffic behind the page.
+        logs = self._run_log([])
+        self.assertEqual(logs, ["detail 12345678: api-response none"])
+
+    def test_log_one_line_per_response_then_cap(self):
+        responses = [
+            self._FakeResponse(
+                f"https://api.rightmove.co.uk/api/r{i}",
+                json.dumps({"k": i}).encode())
+            for i in range(12)
+        ]
+        logs = self._run_log(responses)
+        self.assertEqual(len(logs), 10)
+        self.assertTrue(all("api-response" in l for l in logs))
+        self.assertIn("api/r0", logs[0])
+        self.assertIn("api/r9", logs[9])
+        self.assertFalse(any("api/r10" in l for l in logs))
+
+    def test_log_body_too_large_unreadable_and_not_json(self):
+        logs = self._run_log([
+            self._FakeResponse("https://x.co.uk/big", b"x" * 1_000_001),
+            self._FakeResponse("https://x.co.uk/bad", None,
+                               body_error=RuntimeError("closed")),
+            self._FakeResponse("https://x.co.uk/html", b"<html/>"),
+        ])
+        self.assertEqual(len(logs), 3)
+        self.assertIn("body>1MB", logs[0])
+        self.assertIn("unreadable", logs[1])
+        self.assertIn("not-json", logs[2])
+
+    def test_log_never_raises_on_broken_response(self):
+        class _BrokenUrlResponse:
+            @property
+            def url(self):
+                raise RuntimeError("gone")
+
+            async def body(self):
+                return b"{}"
+
+        logs = self._run_log([_BrokenUrlResponse()])
+        self.assertEqual(logs, [])
+
+    def test_schema_switch_exists_default_on_boolean(self):
+        schema_path = os.path.join(
+            os.path.dirname(__file__), "..", ".actor", "input_schema.json")
+        with open(schema_path, encoding="utf-8") as fh:
+            schema = json.load(fh)
+        prop = schema["properties"]["sniffDetailResponses"]
+        self.assertEqual(prop["type"], "boolean")
+        self.assertIs(prop["default"], True)
 
 
 if __name__ == "__main__":

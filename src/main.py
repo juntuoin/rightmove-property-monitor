@@ -305,18 +305,28 @@ What is NOT verified yet (platform trial must confirm)
   reads __NEXT_DATA__ only. Round 10 therefore adds diagnosis
   only: when a loaded detail page has no __NEXT_DATA__,
   ``diagnose_detail_page_structure`` logs one
-  ``page-structure`` line — script inventory (id/type/src/len),
-  JSON-LD @type values, the 3 largest inline scripts' JSON
-  kind + top-level keys, and presence of the markers this
-  codebase already names (priceHistory / priceChanges /
-  soldPrice / propertyData) plus framework-generic ones
-  (__next_f, application/ld+json) and the visible "Added on /
-  Reduced on / Price history" date lines. The next trial's
-  structure line decides the fork: a JSON blob whose top keys
-  include a history-shaped list -> parse that carrier; JSON-LD
-  only -> price but no history; visible date lines only -> DOM
-  text, no structured history; none of the above -> the page
-  carries no price history and the Actor should go list-only.
+  ``page-structure`` line — script count, JSON-LD @type values,
+  the 3 largest inline scripts' length + JSON kind + top-level
+  keys, and presence of the markers this codebase already names
+  (priceHistory / priceChanges / soldPrice / propertyData) plus
+  framework-generic ones (__next_f, application/ld+json) and the
+  visible "Added on / Reduced on / Price history" date lines.
+  Round 11 compacts that line to at most 300 chars (round 10's
+  full script inventory ran to a few KB and the platform
+  truncated it mid-line, cutting off the contains evidence) and
+  adds detail-page response sniffing (default on, input
+  ``sniffDetailResponses``): one ``api-response`` line per JSON
+  response the detail load makes (URL host+path + top-level
+  keys only) — no body is stored and nothing sniffed feeds the
+  parser, so the page-shape verdict stays evidence-only. The
+  next trial's structure + api-response lines decide the fork:
+  a JSON blob whose top keys include a history-shaped list ->
+  parse that carrier; JSON-LD only -> price but no history;
+  visible date lines only -> DOM text, no structured history;
+  an api-response whose keys carry the listing -> the data
+  arrives over API (parse that response next round, named from
+  the log, not guessed); none of the above -> the page carries
+  no price history and the Actor should go list-only.
 Rentals are a different search (different URL, weekly prices) and are
 deliberately out of scope for v0.1.0.
 """
@@ -1888,11 +1898,17 @@ def diagnose_detail_page(html_text: str) -> dict:
 _SCRIPT_TAG_RE = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.S | re.I)
 _SCRIPT_ATTR_RE = re.compile(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 # Caps: the dict keeps at most 50 script entries (a real page has
-# far fewer); the log line shows the first 30, and only the 3
-# largest inline scripts are described. Keeps one detail's
-# structure line to a few KB in the trial log.
+# far fewer); only the 3 largest inline scripts are described.
+# The log line never lists scripts at all (round 11): the round-10
+# line printed the first 30 entries, ran to a few KB, and the
+# platform truncated it mid-line ([line-too-long]) — cutting off
+# exactly the ``contains`` evidence the trial needed. The line
+# now carries only the script COUNT plus the compact summary, and
+# a budget enforcer in ``_format_detail_structure_log`` keeps it
+# within _STRUCTURE_LOG_LINE_MAX chars so the whole line (contains
+# included) survives the platform log.
 _STRUCTURE_SCRIPT_CAP = 50
-_STRUCTURE_LOG_SCRIPT_CAP = 30
+_STRUCTURE_LOG_LINE_MAX = 300
 _STRUCTURE_TOP_KEYS_CAP = 25
 _STRUCTURE_LARGEST_COUNT = 3
 # Substring markers reported present/absent in the raw HTML. Only
@@ -2051,44 +2067,191 @@ def diagnose_detail_page_structure(html_text: str) -> dict:
 
 
 def _format_detail_structure_log(item_id, structure: dict) -> str:
-    """One page-structure line for the trial log.
+    """One compact page-structure line for the trial log (round 11).
 
-    ``detail <id>: page-structure scripts=N [id/type/src/len …]
-    json_ld_types=[…] largest=[len=… <kind> keys=[…] …]
-    contains={marker=bool, …}``. The script list is capped so the
-    line stays a few KB; the returned dict (not the line) holds
-    the full inventory for tests.
+    ``detail <id>: page-structure n=N ld=[…]
+    big=len/kind[:keys],… contains={marker=bool, …}`` — compact on
+    purpose: the round-10 line printed the whole script inventory
+    (a few KB) and the platform truncated it mid-line
+    ([line-too-long]), cutting off exactly the ``contains``
+    evidence the trial needed. The script list is gone entirely
+    (the returned dict, not the line, holds the full inventory
+    for tests); the line keeps only the script COUNT (``n=``),
+    the JSON-LD types, the 3 largest inline scripts (length +
+    kind; top keys only when the blob is JSON), and the FULL
+    contains dict. Kinds are abbreviated in the line only: obj =
+    JSON object, arr = JSON array, js = not JSON at all (the dict
+    keeps the full ``object`` / ``array`` / ``not-json`` words).
+    A budget enforcer trims the lowest-priority evidence first —
+    largest keys (last entry first), then extra JSON-LD types,
+    then the smallest largest-scripts — so the line stays within
+    ``_STRUCTURE_LOG_LINE_MAX`` chars. The contains dict is
+    never trimmed: it is the evidence the round-10 trial lost.
     """
-    parts: list[str] = []
-    for entry in structure["scripts"][:_STRUCTURE_LOG_SCRIPT_CAP]:
-        label = entry["id"] or entry["src"] or "inline"
-        bits = [label]
-        if entry["type"]:
-            bits.append(f"type={entry['type']}")
-        bits.append(f"len={entry['length']}")
-        parts.append(" ".join(bits))
-    largest_bits: list[str] = []
-    for desc in structure["largest_inline_scripts"]:
-        bit = f"len={desc['length']} {desc['json_kind']}"
-        if desc.get("json_top_keys"):
-            bit += f" keys={desc['json_top_keys']}"
-        if desc["json_kind"] == "array":
-            bit += f" n={desc.get('json_len', 0)}"
-        largest_bits.append(bit)
-    contains = ", ".join(
-        f"{key}={str(value).lower()}"
-        for key, value in structure["contains"].items()
-    )
-    line = (
-        f"detail {item_id}: page-structure "
-        f"scripts={structure['script_count']}"
-    )
-    if parts:
-        line += f" [{'; '.join(parts)}]"
-    line += f" json_ld_types={structure['json_ld_types']}"
-    line += f" largest=[{'; '.join(largest_bits)}]"
-    line += f" contains={{{contains}}}"
+    largest = structure["largest_inline_scripts"]
+
+    def render(key_counts, ld_cap, largest_n):
+        ld_types = structure["json_ld_types"]
+        if ld_cap is not None:
+            shown = ld_types[:ld_cap]
+            extra = len(ld_types) - len(shown)
+            ld_repr = repr(shown)
+            if extra:
+                ld_repr = ld_repr[:-1] + f", +{extra}]"
+        else:
+            ld_repr = repr(ld_types)
+        bits: list[str] = []
+        for idx, desc in enumerate(largest[:largest_n]):
+            kind = {"object": "obj", "array": "arr"}.get(
+                desc["json_kind"], "js")
+            bit = f"{desc['length']}/{kind}"
+            keys = (desc.get("json_top_keys") or [])[:key_counts[idx]]
+            if keys and desc["json_kind"] in ("object", "array"):
+                bit += ":" + ",".join(keys)
+            bits.append(bit)
+        contains = ",".join(
+            f"{key}={str(value).lower()}"
+            for key, value in structure["contains"].items()
+        )
+        return (
+            f"detail {item_id}: page-structure "
+            f"n={structure['script_count']} "
+            f"ld={ld_repr} "
+            f"big={','.join(bits)} "
+            f"contains={{{contains}}}"
+        )
+
+    key_counts = [
+        min(5, len(desc.get("json_top_keys") or []))
+        for desc in largest
+    ]
+    largest_n = len(largest)
+    ld_cap: int | None = None
+    line = render(key_counts, ld_cap, largest_n)
+    # 1. Largest keys, last entry first (the first entry's keys
+    # are the most likely carrier — they go last).
+    while len(line) > _STRUCTURE_LOG_LINE_MAX and any(key_counts):
+        for idx in range(len(key_counts) - 1, -1, -1):
+            if key_counts[idx]:
+                key_counts[idx] = 0
+                break
+        line = render(key_counts, ld_cap, largest_n)
+    # 2. JSON-LD types beyond the first (rarely more than one).
+    while (len(line) > _STRUCTURE_LOG_LINE_MAX
+           and len(structure["json_ld_types"]) > 1
+           and ld_cap != 1):
+        ld_cap = 1
+        line = render(key_counts, ld_cap, largest_n)
+    # 3. Smallest largest-scripts, last first (keep at least one).
+    while len(line) > _STRUCTURE_LOG_LINE_MAX and largest_n > 1:
+        largest_n -= 1
+        line = render(key_counts, ld_cap, largest_n)
     return line
+
+
+# Round 11 — detail-page response sniffing (diagnosis only).
+# The page is a React app shell with no data JSON in the HTML, so
+# the data may arrive over a later network request. The listener
+# records NOTHING but the response URL and content-type (sync
+# reads, in the handler itself); bodies are read later, async,
+# and only their top-level JSON keys are ever logged — no body,
+# price, or personal data is stored or pushed. Per detail at most
+# _DETAIL_SNIFF_MAX_PER_DETAIL JSON responses are logged, bodies
+# over _DETAIL_SNIFF_MAX_BODY_BYTES are not parsed, and the whole
+# listener is capped at _DETAIL_SNIFF_MAX_TOTAL responses per
+# run. The parser still reads __NEXT_DATA__ only: a sniffed
+# response never feeds parsing, so this cannot invent a carrier.
+_DETAIL_SNIFF_MAX_PER_DETAIL = 10
+_DETAIL_SNIFF_MAX_TOTAL = 500
+_DETAIL_SNIFF_MAX_BODY_BYTES = 1_000_000
+_DETAIL_SNIFF_MAX_KEYS = 10
+_DETAIL_SNIFF_MAX_URL_LEN = 120
+
+
+def _sniffed_response_url(url: str) -> str:
+    """Host+path of a sniffed response URL, capped, query stripped."""
+    parsed = urlparse(url or "")
+    return (parsed.netloc + parsed.path)[:_DETAIL_SNIFF_MAX_URL_LEN]
+
+
+def _summarize_json_body(body: bytes) -> dict | None:
+    """Top-level shape of a response body: {"kind", "keys", "len"}.
+
+    kind is "object" (keys = first _DETAIL_SNIFF_MAX_KEYS top
+    keys) or "array" (keys = first item's top keys when the first
+    item is an object, len = item count). None when the body is
+    not JSON at all. Never raises.
+    """
+    try:
+        parsed = json.loads((body or b"").decode("utf-8", "replace"))
+    except (ValueError, TypeError):
+        return None
+    if isinstance(parsed, dict):
+        return {"kind": "object",
+                "keys": list(parsed.keys())[:_DETAIL_SNIFF_MAX_KEYS],
+                "len": None}
+    if isinstance(parsed, list):
+        keys: list[str] = []
+        if parsed and isinstance(parsed[0], dict):
+            keys = list(parsed[0].keys())[:_DETAIL_SNIFF_MAX_KEYS]
+        return {"kind": "array", "keys": keys, "len": len(parsed)}
+    return None
+
+
+def _format_sniffed_response_log(item_id, url: str, summary) -> str:
+    """One compact line per sniffed JSON response.
+
+    ``detail <id>: api-response <host+path> keys=[…]`` for an
+    object, ``… array n=N keys=[…]`` for an array, ``… not-json``
+    when a JSON content-type carried an unparsable body,
+    ``… body>1MB`` when the body was too large to parse, and
+    ``… unreadable`` when the body could not be read at all.
+    """
+    short_url = _sniffed_response_url(url)
+    if summary is None:
+        return f"detail {item_id}: api-response {short_url} not-json"
+    if summary["kind"] == "array":
+        line = (f"detail {item_id}: api-response {short_url} "
+                f"array n={summary['len']}")
+    else:
+        line = f"detail {item_id}: api-response {short_url}"
+    if summary["keys"]:
+        line += f" keys={summary['keys']}"
+    return line
+
+
+async def _log_sniffed_responses(item_id, responses, log) -> None:
+    """Log one compact line per JSON response seen during one
+    detail load (``responses`` are the Playwright response
+    objects the listener recorded since the load started, in
+    arrival order). Logs ``detail <id>: api-response none`` when
+    the load made no JSON request at all — that absence is itself
+    evidence (no API traffic behind the detail page). Never
+    raises: a logging failure must not break the detail load.
+    """
+    try:
+        if not responses:
+            log(f"detail {item_id}: api-response none")
+            return
+        for response in list(responses)[:_DETAIL_SNIFF_MAX_PER_DETAIL]:
+            try:
+                url = response.url
+            except Exception:  # noqa: BLE001 - no URL, nothing to log
+                continue
+            try:
+                body = await response.body()
+            except Exception:  # noqa: BLE001 - body unreadable
+                log(f"detail {item_id}: api-response "
+                    f"{_sniffed_response_url(url)} unreadable")
+                continue
+            if len(body or b"") > _DETAIL_SNIFF_MAX_BODY_BYTES:
+                log(f"detail {item_id}: api-response "
+                    f"{_sniffed_response_url(url)} body>1MB")
+                continue
+            log(_format_sniffed_response_log(
+                item_id, url, _summarize_json_body(body)))
+    except Exception:  # noqa: BLE001 - sniff logging never breaks a load
+        pass
 
 
 def _failed_detail_diagnosis(html_length: int = 0) -> dict:
@@ -2804,21 +2967,71 @@ async def run_browser(actor_input: dict, push, log) -> dict:
                 # they are processed (streaming) — the old code
                 # pushed only after the whole stage, so a platform
                 # timeout mid-stage lost every collected row.
-                async def _load_detail(item):
-                    return await _load_real_page(
-                        page, item["listingUrl"], poll_seconds,
-                        budget_s=DETAIL_TIMEOUT_S,
-                        is_real=_is_real_detail_page,
-                    )
+                # Round 11: detail-page response sniffing (diagnosis
+                # only, default on — input ``sniffDetailResponses``).
+                # Verified by grep: this codebase has NO response
+                # listener anywhere (99acres has ``_on_response``;
+                # Rightmove never did), so the React-shell question
+                # — does the data arrive over a later API request? —
+                # has never been observed. The listener is attached
+                # to the same page the detail loads use, gated by
+                # ``sniff_on`` so only the detail stage is recorded
+                # (search-page traffic is not sniffed), and it
+                # records only JSON content-type responses: URL +
+                # content-type in the sync handler, top-level keys
+                # logged after each load by
+                # ``_log_sniffed_responses``. No body, price, or
+                # personal data is stored; nothing sniffed feeds
+                # the parser. The flag (not page.off) gates it:
+                # detaching is avoided so a missing/renamed off
+                # API can never break the run, and the page is
+                # closed at the end of this function anyway.
+                sniff = bool(actor_input.get(
+                    "sniffDetailResponses", True))
+                sniffed: list = []
+                sniff_on = False
 
-                detail_counts = await _enrich_details_and_push(
-                    collected,
-                    load_detail=_load_detail,
-                    push=push,
-                    log=log,
-                    delay_s=delay_s,
-                    liveness=lambda: _browser_liveness(browser, page),
-                )
+                def _on_detail_response(response):
+                    if not sniff_on:
+                        return
+                    try:
+                        ctype = ((response.headers or {}).get(
+                            "content-type", "") or "")
+                    except Exception:  # noqa: BLE001 - no headers
+                        return
+                    if "json" not in ctype.lower():
+                        return
+                    if len(sniffed) >= _DETAIL_SNIFF_MAX_TOTAL:
+                        return
+                    sniffed.append(response)
+
+                if sniff:
+                    page.on("response", _on_detail_response)
+                try:
+                    sniff_on = True
+
+                    async def _load_detail(item):
+                        mark = len(sniffed)
+                        result = await _load_real_page(
+                            page, item["listingUrl"], poll_seconds,
+                            budget_s=DETAIL_TIMEOUT_S,
+                            is_real=_is_real_detail_page,
+                        )
+                        if sniff:
+                            await _log_sniffed_responses(
+                                item["id"], sniffed[mark:], log)
+                        return result
+
+                    detail_counts = await _enrich_details_and_push(
+                        collected,
+                        load_detail=_load_detail,
+                        push=push,
+                        log=log,
+                        delay_s=delay_s,
+                        liveness=lambda: _browser_liveness(browser, page),
+                    )
+                finally:
+                    sniff_on = False
             else:
                 for item in collected:
                     await push(item)

@@ -134,6 +134,13 @@
       "title": "Slack webhook URL",
       "type": "string"
     },
+    "sniffDetailResponses": {
+      "default": true,
+      "description": "When true (default), the detail stage listens for JSON responses the detail page makes after load and logs one compact line per response (URL host+path + top-level JSON keys only). Diagnosis only: it records whether the detail data arrives over a later API request — no response body, price, or personal data is stored, and nothing sniffed feeds the parser. Turn off to save a little time per detail.",
+      "prefill": true,
+      "title": "Sniff detail-page API responses (diagnosis)",
+      "type": "boolean"
+    },
     "sortBy": {
       "default": "",
       "description": "Sort order for the search (passed as Rightmove sortType). '' = site default. Values follow the commonly cited mapping — 6 = newest, 10 = price ascending, 11 = price descending — which is NOT yet verified against a real page; the platform trial must check the URL the site emits when sorting in the browser.",

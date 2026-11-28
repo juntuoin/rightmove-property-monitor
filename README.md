@@ -101,9 +101,13 @@ v0.1.0 不做。
   0.0.9 复试已确认：后缀每次都出现，`next_data_substring=false`、
   html 40–89 万字节——详情页是真实大页面、但确实没有
   `__NEXT_DATA__` 标签）。Round 10 无 `__NEXT_DATA__` 的详情再多记
-  一行 `page-structure`（script 清单、JSON-LD 类型、最大内联脚本的
-  顶层键、已知标记有无），用来定位数据到底在哪个载体里；解析本身
-  仍只读 `__NEXT_DATA__`，不猜新载体。
+  一行 `page-structure`（script 总数、JSON-LD 类型、最大内联脚本的
+  长度与 JSON 种类及顶层键、已知标记有无），用来定位数据到底在哪个
+  载体里；Round 11 把这行压到 300 字符以内（第十轮平台截断了超长行，
+  `contains` 证据被截掉），并给详情页加响应嗅探（默认开，
+  `sniffDetailResponses`）：详情加载期间的 JSON 响应只记一行
+  `api-response <host+path> keys=[…]`，判断数据是否走后期 API 回来；
+  解析本身仍只读 `__NEXT_DATA__`，不猜新载体。
   预算耗尽后补推的标 `(unenriched: stage budget exhausted)`）。
   详情解析另加递归回退：价格历史不在候选键路径下时，全文搜
   `__NEXT_DATA__` 里任何能归一化出带价条目的 history 列表。
@@ -118,6 +122,7 @@ v0.1.0 不做。
 | `maxItems` | 默认 50，去重+筛选之后数 |
 | `maxPagesPerSearch` | 默认 0 = 不限（到 maxItems 或末页为止）；1 = 只第一页 |
 | `fetchDetails` | 默认 true；关了则 description / priceHistory / soldPrice / tenure / sizeSqft 为空 |
+| `sniffDetailResponses` | 默认 true；详情页 JSON 响应嗅探（诊断用，只记 URL + 顶层键，不存 body、不影响解析），关了少记几行日志 |
 | `onlyNew` / `resetState` | 增量开关；KV store `rightmove-property-state` 存 id → 上次价 |
 | `pollSeconds` | 默认 90，每页等真实页的最长轮询 |
 | `proxyConfiguration` | Apify Proxy 标准字段；默认住宅组 GB 出口 |
