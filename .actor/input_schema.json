@@ -1,1 +1,183 @@
-{"properties":{"bedroomsMin":{"description":"Minimum bedrooms, e.g. 2. Applied server-side as a URL parameter AND re-checked client-side after fetching (the server parameter name is unverified — the client-side check is authoritative).","editor":"number","minimum":0,"title":"Min bedrooms","type":"integer"},"fetchDetails":{"default":true,"description":"When true, visits each listing's detail page for the full description, price-change history, sold price (Land Registry, when shown), tenure and floor area. Slower and more requests — turn off for fast list-only scraping. With this off, description / priceHistory / soldPrice / tenure / sizeSqft are empty (null / []) — that is by design, not a scrape failure. Note: the detail-page data shape is not yet verified against a real page; fields that the page does not carry stay empty.","prefill":true,"title":"Fetch full listing details (price history, description)","type":"boolean"},"location":{"description":"Area to watch, e.g. 'London', 'Manchester', 'Edinburgh'. London, Bristol and Camden Town resolve from a built-in map with no network call (London -> REGION^87490); other areas resolve via the site's typeahead. You can also paste a locationIdentifier directly here (e.g. 'REGION^87490' — find it in a Rightmove search URL in your browser). Ignored when Location identifier below is set. Optional when Location identifier is set — give one of the two.","editor":"textfield","title":"Location (area name or locationIdentifier)","type":"string"},"locationIdentifier":{"description":"Optional override: a Rightmove locationIdentifier such as 'REGION^87490' (London). Use this when the area name does not resolve via typeahead — with this set, Location above is not needed at all. When set, Location above is ignored.","editor":"textfield","title":"Location identifier (override)","type":"string"},"maxItems":{"default":50,"description":"Maximum listings to collect, counted AFTER de-duplication (by property id) and filtering. Default 50. Rightmove search pages carry 24 listings each.","editor":"number","maximum":50000,"minimum":0,"prefill":50,"title":"Maximum listings","type":"integer"},"maxPagesPerSearch":{"default":0,"description":"Maximum search result pages per run. 0 = unlimited (until Max listings, or the last page). Set to 1 for the first page only.","editor":"number","minimum":0,"prefill":0,"title":"Max pages","type":"integer"},"onlyNew":{"default":false,"description":"When true, the Actor remembers listing id -> last price in a named Key-Value Store (rightmove-property-state) and only notifies about new listings and price changes. Default off (every run returns the full set, no notifications). Notifications below are only used when this is on.","prefill":false,"title":"Only new / price-changed (incremental alerts)","type":"boolean"},"pollSeconds":{"default":90,"description":"Seconds to poll each page for it to become a real listing page (challenge / slow-load wait). Default 90.","editor":"number","title":"Challenge poll seconds","type":"integer"},"priceMax":{"description":"Maximum asking price in GBP, e.g. 600000. Applied server-side as a URL parameter AND re-checked client-side after fetching. Leave empty for no maximum.","editor":"number","title":"Max price (GBP)","type":"integer"},"priceMin":{"description":"Minimum asking price in GBP, e.g. 300000. Applied server-side as a URL parameter AND re-checked client-side after fetching. Leave empty for no minimum. Listings with no price are kept.","editor":"number","title":"Min price (GBP)","type":"integer"},"propertyType":{"default":"","description":"Property type filter. '' = all types. The URL values (detached / semi-detached / terraced / flat / bungalow / land / park-home) are plausible from Rightmove's public search URLs but NOT yet verified against a real page; the filter is also re-checked client-side on the parsed propertyType.","editor":"select","enum":["","detached","semi-detached","terraced","flat","bungalow","land","park-home"],"prefill":"","title":"Property type","type":"string"},"proxyConfiguration":{"description":"Rightmove blocks datacenter IPs outright at the edge (verified 2026-11-27: plain HTTP 403, Error 54113, Varnish, no vendor fingerprint, no JS challenge; the frontend search API /api/_search is blocked the same way). Apify Proxy is ON by default (residential group, GB exit) — inside the platform the credentials are injected automatically. If residential fails, re-run with apifyProxyGroups changed to UNBLOCKER (no rebuild needed). Set useApifyProxy to false to run without a proxy (likely blocked).","editor":"proxy","properties":{"proxyUrls":{"description":"Custom proxy URLs, used round-robin. Ignored when useApifyProxy is true.","items":{"type":"string"},"title":"Proxy URLs","type":"array"},"useApifyProxy":{"description":"Route requests through Apify Proxy.","title":"Use Apify Proxy","type":"boolean"}},"title":"Proxy configuration","type":"object"},"requestDelayMs":{"default":300,"description":"Polite delay between page requests (ms). Default 300.","editor":"number","maximum":10000,"minimum":0,"prefill":300,"title":"Delay between requests (ms)","type":"integer"},"resetState":{"default":false,"description":"When true (with Only new / price-changed on), clears the remembered prices first, so the next run treats everything as new. Default off.","prefill":false,"title":"Reset incremental state","type":"boolean"},"slackWebhookUrl":{"description":"Optional: posts a Slack message per run (summary + every new/price-changed listing; splits into multiple messages when too long) when Only new / price-changed is on and there is something new/changed. Needs a Slack Incoming Webhook URL. Without Only new it is not used. Notification failure never fails the run.","editor":"textfield","isSecret":true,"title":"Slack webhook URL","type":"string"},"sortBy":{"default":"","description":"Sort order for the search (passed as Rightmove sortType). '' = site default. Values follow the commonly cited mapping — 6 = newest, 10 = price ascending, 11 = price descending — which is NOT yet verified against a real page; the platform trial must check the URL the site emits when sorting in the browser.","editor":"select","enum":["","6","10","11"],"prefill":"","title":"Sort results by","type":"string"},"telegramBotToken":{"description":"Optional: Telegram bot token (from @BotFather). Needs Telegram chat ID too. Sends a Telegram message per run (every new/price-changed listing; splits into multiple messages when too long) when Only new / price-changed is on and there is something new/changed. Without Only new it is not used. Notification failure never fails the run.","editor":"textfield","isSecret":true,"title":"Telegram bot token","type":"string"},"telegramChatId":{"description":"Optional: Telegram chat ID to send alerts to (the channel, group or user ID). Needs Telegram bot token too.","editor":"textfield","title":"Telegram chat ID","type":"string"},"webhookHeaders":{"description":"Extra HTTP headers for the webhook, e.g. {\"Authorization\": \"Bearer <token>\"}. Webhook only; Slack and Telegram use their own fields.","editor":"json","isSecret":true,"title":"Webhook headers (JSON)","type":"object"},"webhookUrl":{"description":"Optional: POSTs one JSON message per run (all new/price-changed items, no item cap) when Only new / price-changed is on and there is something new/changed. Without Only new it is not used. Notification failure never fails the run.","editor":"textfield","isSecret":true,"title":"Webhook URL","type":"string"}},"required":[],"schemaVersion":1,"title":"Rightmove Property Monitor input","type":"object"}
+{
+  "properties": {
+    "bedroomsMin": {
+      "description": "Minimum bedrooms, e.g. 2. Applied server-side as a URL parameter AND re-checked client-side after fetching (the server parameter name is unverified — the client-side check is authoritative).",
+      "editor": "number",
+      "minimum": 0,
+      "title": "Min bedrooms",
+      "type": "integer"
+    },
+    "fetchDetails": {
+      "default": true,
+      "description": "When true, visits each listing's detail page for the full description, price-change history, sold price (Land Registry, when shown), tenure and floor area. Slower and more requests — turn off for fast list-only scraping. With this off, description / priceHistory / soldPrice / tenure / sizeSqft are empty (null / []) — that is by design, not a scrape failure. Note: the detail-page data shape is not yet verified against a real page; fields that the page does not carry stay empty.",
+      "prefill": true,
+      "title": "Fetch full listing details (price history, description)",
+      "type": "boolean"
+    },
+    "location": {
+      "description": "Area to watch, e.g. 'London', 'Manchester', 'Edinburgh'. London, Bristol, Camden Town, Manchester, Manchester City Centre, Birmingham, Edinburgh, Glasgow, Glasgow City Centre, Leeds City Centre, Liverpool and Liverpool City Centre resolve from a built-in map with no network call (London -> REGION^87490); other areas resolve via the site's typeahead, which the residential proxy currently blocks (HTTP 403) — for an unmapped area, pass a locationIdentifier directly or re-run with apifyProxyGroups UNBLOCKER. You can also paste a locationIdentifier directly here (e.g. 'REGION^87490' — find it in a Rightmove search URL in your browser). Ignored when Location identifier below is set. Optional when Location identifier is set — give one of the two.",
+      "editor": "textfield",
+      "title": "Location (area name or locationIdentifier)",
+      "type": "string"
+    },
+    "locationIdentifier": {
+      "description": "Optional override: a Rightmove locationIdentifier such as 'REGION^87490' (London). Use this when the area name does not resolve via typeahead — with this set, Location above is not needed at all. When set, Location above is ignored.",
+      "editor": "textfield",
+      "title": "Location identifier (override)",
+      "type": "string"
+    },
+    "maxItems": {
+      "default": 50,
+      "description": "Maximum listings to collect, counted AFTER de-duplication (by property id) and filtering. Default 50. Rightmove search pages carry 24 listings each.",
+      "editor": "number",
+      "maximum": 50000,
+      "minimum": 0,
+      "prefill": 50,
+      "title": "Maximum listings",
+      "type": "integer"
+    },
+    "maxPagesPerSearch": {
+      "default": 0,
+      "description": "Maximum search result pages per run. 0 = unlimited (until Max listings, or the last page). Set to 1 for the first page only.",
+      "editor": "number",
+      "minimum": 0,
+      "prefill": 0,
+      "title": "Max pages",
+      "type": "integer"
+    },
+    "onlyNew": {
+      "default": false,
+      "description": "When true, the Actor remembers listing id -> last price in a named Key-Value Store (rightmove-property-state) and only notifies about new listings and price changes. Default off (every run returns the full set, no notifications). Notifications below are only used when this is on.",
+      "prefill": false,
+      "title": "Only new / price-changed (incremental alerts)",
+      "type": "boolean"
+    },
+    "pollSeconds": {
+      "default": 90,
+      "description": "Seconds to poll each page for it to become a real listing page (challenge / slow-load wait). Default 90.",
+      "editor": "number",
+      "title": "Challenge poll seconds",
+      "type": "integer"
+    },
+    "priceMax": {
+      "description": "Maximum asking price in GBP, e.g. 600000. Applied server-side as a URL parameter AND re-checked client-side after fetching. Leave empty for no maximum.",
+      "editor": "number",
+      "title": "Max price (GBP)",
+      "type": "integer"
+    },
+    "priceMin": {
+      "description": "Minimum asking price in GBP, e.g. 300000. Applied server-side as a URL parameter AND re-checked client-side after fetching. Leave empty for no minimum. Listings with no price are kept.",
+      "editor": "number",
+      "title": "Min price (GBP)",
+      "type": "integer"
+    },
+    "propertyType": {
+      "default": "",
+      "description": "Property type filter. '' = all types. The URL values (detached / semi-detached / terraced / flat / bungalow / land / park-home) are plausible from Rightmove's public search URLs but NOT yet verified against a real page; the filter is also re-checked client-side on the parsed propertyType.",
+      "editor": "select",
+      "enum": [
+        "",
+        "detached",
+        "semi-detached",
+        "terraced",
+        "flat",
+        "bungalow",
+        "land",
+        "park-home"
+      ],
+      "prefill": "",
+      "title": "Property type",
+      "type": "string"
+    },
+    "proxyConfiguration": {
+      "description": "Rightmove blocks datacenter IPs outright at the edge (verified 2026-11-27: plain HTTP 403, Error 54113, Varnish, no vendor fingerprint, no JS challenge; the frontend search API /api/_search is blocked the same way). Apify Proxy is ON by default (residential group, GB exit) — inside the platform the credentials are injected automatically. If residential fails, re-run with apifyProxyGroups changed to UNBLOCKER (no rebuild needed). Set useApifyProxy to false to run without a proxy (likely blocked).",
+      "editor": "proxy",
+      "properties": {
+        "proxyUrls": {
+          "description": "Custom proxy URLs, used round-robin. Ignored when useApifyProxy is true.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Proxy URLs",
+          "type": "array"
+        },
+        "useApifyProxy": {
+          "description": "Route requests through Apify Proxy.",
+          "title": "Use Apify Proxy",
+          "type": "boolean"
+        }
+      },
+      "title": "Proxy configuration",
+      "type": "object"
+    },
+    "requestDelayMs": {
+      "default": 300,
+      "description": "Polite delay between page requests (ms). Default 300.",
+      "editor": "number",
+      "maximum": 10000,
+      "minimum": 0,
+      "prefill": 300,
+      "title": "Delay between requests (ms)",
+      "type": "integer"
+    },
+    "resetState": {
+      "default": false,
+      "description": "When true (with Only new / price-changed on), clears the remembered prices first, so the next run treats everything as new. Default off.",
+      "prefill": false,
+      "title": "Reset incremental state",
+      "type": "boolean"
+    },
+    "slackWebhookUrl": {
+      "description": "Optional: posts a Slack message per run (summary + every new/price-changed listing; splits into multiple messages when too long) when Only new / price-changed is on and there is something new/changed. Needs a Slack Incoming Webhook URL. Without Only new it is not used. Notification failure never fails the run.",
+      "editor": "textfield",
+      "isSecret": true,
+      "title": "Slack webhook URL",
+      "type": "string"
+    },
+    "sortBy": {
+      "default": "",
+      "description": "Sort order for the search (passed as Rightmove sortType). '' = site default. Values follow the commonly cited mapping — 6 = newest, 10 = price ascending, 11 = price descending — which is NOT yet verified against a real page; the platform trial must check the URL the site emits when sorting in the browser.",
+      "editor": "select",
+      "enum": [
+        "",
+        "6",
+        "10",
+        "11"
+      ],
+      "prefill": "",
+      "title": "Sort results by",
+      "type": "string"
+    },
+    "telegramBotToken": {
+      "description": "Optional: Telegram bot token (from @BotFather). Needs Telegram chat ID too. Sends a Telegram message per run (every new/price-changed listing; splits into multiple messages when too long) when Only new / price-changed is on and there is something new/changed. Without Only new it is not used. Notification failure never fails the run.",
+      "editor": "textfield",
+      "isSecret": true,
+      "title": "Telegram bot token",
+      "type": "string"
+    },
+    "telegramChatId": {
+      "description": "Optional: Telegram chat ID to send alerts to (the channel, group or user ID). Needs Telegram bot token too.",
+      "editor": "textfield",
+      "title": "Telegram chat ID",
+      "type": "string"
+    },
+    "webhookHeaders": {
+      "description": "Extra HTTP headers for the webhook, e.g. {\"Authorization\": \"Bearer <token>\"}. Webhook only; Slack and Telegram use their own fields.",
+      "editor": "json",
+      "isSecret": true,
+      "title": "Webhook headers (JSON)",
+      "type": "object"
+    },
+    "webhookUrl": {
+      "description": "Optional: POSTs one JSON message per run (all new/price-changed items, no item cap) when Only new / price-changed is on and there is something new/changed. Without Only new it is not used. Notification failure never fails the run.",
+      "editor": "textfield",
+      "isSecret": true,
+      "title": "Webhook URL",
+      "type": "string"
+    }
+  },
+  "required": [],
+  "schemaVersion": 1,
+  "title": "Rightmove Property Monitor input",
+  "type": "object"
+}

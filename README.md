@@ -50,13 +50,31 @@ v0.1.0 不做。
 必填二选一：`location` 或 `locationIdentifier`（给一个即可；两个都给
 时 `locationIdentifier` 赢）。其余全是选填：
 
-- 内置映射（Round 3，2026-11-28）：London → `REGION^87490`、Bristol →
-  `REGION^219`、Camden Town → `REGION^85262`，三个值均来自实测（见
+- 内置映射（Round 3 建、Round 4 扩到 12 个，2026-11-28）：London →
+  `REGION^87490`、Bristol → `REGION^219`、Camden Town → `REGION^85262`、
+  Manchester → `REGION^904`、Manchester City Centre → `REGION^94019`、
+  Birmingham → `REGION^162`、Edinburgh → `REGION^475`、Glasgow →
+  `REGION^550`、Glasgow City Centre → `REGION^93616`、Leeds City Centre →
+  `REGION^96885`、Liverpool → `REGION^813`、Liverpool City Centre →
+  `REGION^94022`。每个值均来自实测或真实 Rightmove 搜索 URL（见
   `src/main.py::KNOWN_LOCATION_IDENTIFIERS` 注释），填城市名即直接用，
-  不走 typeahead —— 即使两个 typeahead 端点都 403 也能跑。其他城市仍
-  走 typeahead；typeahead 全失败时代码还会在首页访问暖好会话后重试一次
-  LOS 端点（暖会话重试，平台试跑待验证），再失败才报错并提示直接传
-  identifier。
+  不走 typeahead —— 即使两个 typeahead 端点都 403 也能跑。注意：只有
+  "Leeds City Centre" 进了映射，单独的 "Leeds" 没进（没找到可核实的
+  Leeds 市值）；"Edinburgh, City Of"（`REGION^61464`，议会区）也没进，
+  与 Edinburgh 市（`REGION^475`）是两个不同区域。其他城市仍走
+  typeahead；typeahead 全失败时直接传 identifier，或把
+  `apifyProxyGroups` 切到 `["UNBLOCKER"]` 再跑。**暖会话重试已证伪
+  （Round 4，2026-11-28，构建 0.0.4 Manchester 复试：暖会话后 LOS
+  仍 403）**——住宅出口 IP 在边缘层被标记，不是会话门控；代码里第 4
+  路还留着（一次廉价请求），但不要再指望它。
+- 详情诊断（Round 4）：每次详情加载都会在日志里记一行 outcome
+  （`detail <id>: detail_history_ok / detail_no_history_on_page /
+  detail_history_parse_missed / detail_no_next_data /
+  detail_load_failed`，附 `history_keys / history_lists / raw_entries /
+  parsed`），跑完再记一行 `details: …` 汇总。London 复试 10 条
+  priceHistory 全空的原因，下一轮试跑看这两行日志就能定性，不用再猜。
+  详情解析另加递归回退：价格历史不在候选键路径下时，全文搜
+  `__NEXT_DATA__` 里任何能归一化出带价条目的 history 列表。
 
 | 输入 | 说明 |
 |---|---|
@@ -120,13 +138,21 @@ priceHistory, soldPrice, description, scrapedAt
    但会丢覆盖量 —— 试跑时核对返回条数是否符合预期。
 4. **详情页 `__NEXT_DATA__` 形状**：价格历史、soldPrice、tenure、面积的
    键路径全是候选路径（代码里列清了），从未在真实详情页上验证过。
-   试跑时先看 `fetchDetails` 开的 10 条里这几个字段的空值率。
+   2026-11-28 London 复试：10 条 `priceHistory` 全空。Round 4 已加
+   诊断（每条详情一行 outcome + 跑完一行 `details: …` 汇总，见上）与
+   递归回退（history 列表嵌在意外位置也能找到），下一轮试跑先看这两
+   行日志定性：`no_history` 占多数 = 页上真没历史；`parse_missed` 占
+   多数 = 解析器是缺口；`failed` / `no_next_data` 占多数 = 加载是缺口。
 5. **typeahead 端点**（`los.rightmove.co.uk/typeahead?query=…&limit=10&exclude=STREET`，
    2026-11-28 第二轮修复后主路径；旧 `www…/typeahead/uknostreet/<query>.json` 仅作回落）：
-   LOS 端点本身未经 live 核实（机房 IP 两站都 403，只能等平台住宅代理试跑验证）。
-   若解析失败，报错会提示直接传 `locationIdentifier`。
+   住宅代理下 LOS 与旧端点双双 403（2026-11-28 两轮复试），**暖会话重试
+   也已证伪**（构建 0.0.4 Manchester：暖会话后 LOS 仍 403，边缘层标记的
+   是住宅出口 IP，不是会话）。未进内置映射的城市只有两条路：直接传
+   `locationIdentifier`（在浏览器 Rightmove 搜索 URL 里找），或切
+   `apifyProxyGroups` 到 `UNBLOCKER` 再跑。
 6. **25 条里多那 1 条的性质**：去重逻辑已就绪，但“推广位”只是推测；
    试跑时看去重前后条数差，确认多出的是重复 id 还是真的第 25 条不同房源。
+   London 复试已确认一件事：10 条 id 均为 8 位纯数字（如 `93283044`）。
 
 ## 测试
 

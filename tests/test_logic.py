@@ -12,6 +12,12 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from src.main import (  # noqa: E402
+    DETAIL_OUTCOME_LOAD_FAILED,
+    DETAIL_OUTCOME_NO_HISTORY,
+    DETAIL_OUTCOME_NO_NEXT_DATA,
+    DETAIL_OUTCOME_OK,
+    DETAIL_OUTCOME_PARSE_MISSED,
+    KNOWN_LOCATION_IDENTIFIERS,
     _camoufox_launch_kwargs,
     _challenge_present,
     _is_real_page,
@@ -25,8 +31,10 @@ from src.main import (  # noqa: E402
     build_telegram_messages,
     compute_new_or_changed,
     dedupe_items,
+    diagnose_detail_page,
     enrich_from_detail,
     extract_search_listings,
+    find_price_history_lists,
     find_result_count,
     is_location_identifier,
     lookup_known_location_identifier,
@@ -34,6 +42,7 @@ from src.main import (  # noqa: E402
     normalize_property,
     original_price_from_history,
     parse_detail_html,
+    parse_detail_html_with_diagnosis,
     parse_detail_next_data,
     parse_gbp_amount,
     parse_typeahead_payload,
@@ -791,8 +800,13 @@ class TestKnownLocationIdentifiers(unittest.TestCase):
             lookup_known_location_identifier("Camden Town!"), "REGION^85262")
 
     def test_map_lookup_unknown_city_is_none(self):
-        self.assertIsNone(lookup_known_location_identifier("Manchester"))
-        self.assertIsNone(lookup_known_location_identifier("Edinburgh"))
+        # Round 4: Manchester and Edinburgh ARE mapped now, so the
+        # unknown examples move to cities with no confirmed value:
+        # plain "Leeds" (only "Leeds City Centre" is confirmed) plus
+        # York and Sheffield.
+        self.assertIsNone(lookup_known_location_identifier("Leeds"))
+        self.assertIsNone(lookup_known_location_identifier("York"))
+        self.assertIsNone(lookup_known_location_identifier("Sheffield"))
         self.assertIsNone(lookup_known_location_identifier(""))
         self.assertIsNone(lookup_known_location_identifier(None))
 
@@ -830,11 +844,14 @@ class TestKnownLocationIdentifiers(unittest.TestCase):
             "REGION^904")
 
     def test_unknown_city_still_goes_to_typeahead(self):
+        # "Leeds" is deliberately NOT in the map (round 4: only
+        # "Leeds City Centre" has a confirmed identifier), so it
+        # still exercises the typeahead path.
         page = _FakePage(api_request=_FakeAPIRequest(
             response=_FakeAPIResponse(200, json.dumps({"matches": [
                 {"type": "REGION", "id": 123,
-                 "displayName": "Manchester, Greater Manchester"}]}))))
-        self.assertEqual(self._resolve(page, location="Manchester"), "REGION^123")
+                 "displayName": "Leeds, West Yorkshire"}]}))))
+        self.assertEqual(self._resolve(page, location="Leeds"), "REGION^123")
 
     def test_empty_location_and_no_identifier_raises(self):
         page = _FakePage(api_request=None)
@@ -848,6 +865,12 @@ class TestKnownLocationIdentifiers(unittest.TestCase):
         # HTML page (200, non-JSON) — warmed LOS retry returns the
         # matches. One homepage navigation only (path 3's); the
         # retry re-uses the warmed session, it does not navigate.
+        # NOTE (round 4): this test pins the CODE path only. On the
+        # platform the warmed retry was DISPROVEN (build 0.0.4
+        # Manchester re-trial: warmed retry also 403s — the 403 is
+        # exit-IP reputation, not session-gating). The path stays
+        # as a cheap fourth attempt; the error hint, not this path,
+        # is the way out for an unmapped city.
         page = _FakePage(
             api_request=_FakeAPIRequest(sequence={
                 LOS_TYPEAHEAD_URL: [
@@ -884,6 +907,9 @@ class TestKnownLocationIdentifiers(unittest.TestCase):
         self.assertIn("same-origin fetch", msg)
         self.assertIn("warmed API request", msg)
         self.assertIn("REGION^87490", msg)
+        # Round 4: the hint must name the real ways out — a direct
+        # identifier or the UNBLOCKER proxy group — not just the map.
+        self.assertIn("UNBLOCKER", msg)
 
 
 class TestInputSchemaRound3(unittest.TestCase):
@@ -906,6 +932,183 @@ class TestInputSchemaRound3(unittest.TestCase):
         for name, prop in schema["properties"].items():
             if prop.get("type") == "array":
                 self.assertNotIn("default", prop, name)
+
+
+class TestKnownLocationIdentifiersRound4(unittest.TestCase):
+    """Round 4: map grows 3 -> 12 areas; warmed retry disproven.
+
+    The build 0.0.4 Manchester re-trial (2026-11-28) got 403 on the
+    warmed LOS retry too, so the residential typeahead 403 is
+    exit-IP reputation, not session-gating. The map is now the real
+    way out for the cities it covers, and the failure hint must
+    point at a direct identifier or the UNBLOCKER group. Every new
+    value was read off a real Rightmove search URL whose page title
+    names exactly that area (see KNOWN_LOCATION_IDENTIFIERS) — no
+    value here is guessed.
+    """
+
+    def test_map_has_twelve_entries_all_region_digits_format(self):
+        self.assertEqual(len(KNOWN_LOCATION_IDENTIFIERS), 12)
+        for key, value in KNOWN_LOCATION_IDENTIFIERS.items():
+            with self.subTest(city=key):
+                # Same format as the three round-3 entries:
+                # REGION^<digits>, nothing else.
+                self.assertRegex(value, r"^REGION\^\d+$")
+                self.assertEqual(
+                    lookup_known_location_identifier(key), value)
+
+    def test_round4_cities_lookup(self):
+        expected = {
+            "Manchester": "REGION^904",
+            "Manchester City Centre": "REGION^94019",
+            "Birmingham": "REGION^162",
+            "Edinburgh": "REGION^475",
+            "Glasgow": "REGION^550",
+            "Glasgow City Centre": "REGION^93616",
+            "Leeds City Centre": "REGION^96885",
+            "Liverpool": "REGION^813",
+            "Liverpool City Centre": "REGION^94022",
+        }
+        for city, identifier in expected.items():
+            with self.subTest(city=city):
+                self.assertEqual(
+                    lookup_known_location_identifier(city), identifier)
+
+    def test_plain_leeds_and_edinburgh_city_of_not_mapped(self):
+        # Deliberately NOT added in round 4: no Leeds-city search
+        # URL surfaced (only Leeds City Centre), and REGION^61464
+        # is the "Edinburgh, City Of" council area, not the city.
+        self.assertIsNone(lookup_known_location_identifier("Leeds"))
+        self.assertIsNone(
+            lookup_known_location_identifier("Edinburgh, City Of"))
+
+    def test_manchester_resolves_with_no_network(self):
+        # The city the build 0.0.4 re-trial failed on now resolves
+        # from the map: any network use raises.
+        page = _FakePage(
+            api_request=_FakeAPIRequest(exc=RuntimeError("must not be called")),
+            evaluate_exc=RuntimeError("must not be called"),
+        )
+        resolved = asyncio.run(resolve_location_identifier(
+            page, "Manchester", None))
+        self.assertEqual(resolved, "REGION^904")
+        self.assertEqual(page.context.request.calls, [])
+        self.assertEqual(page.goto_calls, [])
+
+
+class TestDetailDiagnosis(unittest.TestCase):
+    """Round 4: priceHistory diagnosis — three cases, distinguishable.
+
+    The build 0.0.4 London re-trial pushed 10 rows with
+    priceHistory empty on all 10, and the logs could not say
+    whether (a) the detail pages failed to load, (b) they loaded
+    but carry no history, or (c) history is on the page but the
+    parser missed it. diagnose_detail_page classifies every detail
+    load into one of those outcomes, and parse_detail_next_data
+    gained a recursive fallback for case (c).
+    """
+
+    def _detail_html(self, property_data):
+        return _next_data_html(
+            {"props": {"pageProps": {"propertyData": property_data}}})
+
+    def test_history_ok_on_candidate_path(self):
+        detail, diagnosis = parse_detail_html_with_diagnosis(
+            self._detail_html({
+                "description": "Flat.",
+                "priceHistory": [
+                    {"date": "2026-09-01", "price": 600000},
+                    {"date": "2026-11-01", "price": 550000},
+                ],
+            }))
+        self.assertEqual(len(detail["priceHistory"]), 2)
+        self.assertEqual(diagnosis["outcome"], DETAIL_OUTCOME_OK)
+        self.assertTrue(diagnosis["next_data_present"])
+        self.assertTrue(diagnosis["property_node_found"])
+        self.assertEqual(diagnosis["history_parsed"], 2)
+        self.assertIn("props.pageProps.propertyData.priceHistory",
+                      diagnosis["history_key_hits"])
+
+    def test_nested_history_found_by_recursive_fallback(self):
+        # Case (c) fixed: the history list lives under a nesting
+        # none of the candidate paths guesses — the recursive
+        # fallback must still find it.
+        payload = {"props": {"pageProps": {"propertyData": {
+            "description": "Flat.",
+            "analytics": {"priceHistory": [
+                {"date": "2026-09-01", "price": 600000},
+                {"date": "2026-11-01", "price": 550000},
+            ]},
+        }}}}
+        detail = parse_detail_next_data(payload)
+        self.assertEqual(len(detail["priceHistory"]), 2)
+        self.assertEqual(detail["priceHistory"][0]["price"], 600000)
+        _detail2, diagnosis = parse_detail_html_with_diagnosis(
+            _next_data_html(payload))
+        self.assertEqual(diagnosis["outcome"], DETAIL_OUTCOME_OK)
+        self.assertEqual(diagnosis["history_parsed"], 2)
+
+    def test_loaded_page_without_history_keys_is_no_history(self):
+        # Case (b): a real detail page whose JSON carries no
+        # history key anywhere — the page genuinely has no history.
+        _detail, diagnosis = parse_detail_html_with_diagnosis(
+            self._detail_html({"description": "Flat, no history."}))
+        self.assertEqual(diagnosis["outcome"], DETAIL_OUTCOME_NO_HISTORY)
+        self.assertTrue(diagnosis["next_data_present"])
+        self.assertEqual(diagnosis["history_key_hits"], [])
+        self.assertEqual(diagnosis["history_parsed"], 0)
+
+    def test_no_next_data_is_its_own_outcome(self):
+        _detail, diagnosis = parse_detail_html_with_diagnosis(
+            "<html><body>no next data</body></html>")
+        self.assertEqual(diagnosis["outcome"], DETAIL_OUTCOME_NO_NEXT_DATA)
+        self.assertFalse(diagnosis["next_data_present"])
+        self.assertEqual(diagnosis["history_parsed"], 0)
+
+    def test_history_present_but_unparseable_is_parse_missed(self):
+        # Case (c) still open: history-shaped data IS on the page
+        # but no entry carries a parseable price — the parser, not
+        # the page, is the gap, and the outcome must say so.
+        _detail, diagnosis = parse_detail_html_with_diagnosis(
+            self._detail_html({"priceHistory": [
+                {"date": "2026-09-01", "note": "Reduced"},
+                {"date": "2026-11-01", "note": "Reduced again"},
+            ]}))
+        self.assertEqual(diagnosis["outcome"], DETAIL_OUTCOME_PARSE_MISSED)
+        self.assertEqual(diagnosis["history_entries_raw"], 2)
+        self.assertEqual(diagnosis["history_parsed"], 0)
+        self.assertEqual(diagnosis["history_lists_found"], 0)
+
+    def test_find_price_history_lists_ignores_unrelated_arrays(self):
+        # A "history" key holding plain strings is not price
+        # history: the recursive fallback must not false-positive.
+        self.assertEqual(find_price_history_lists(
+            {"props": {"pageProps": {"propertyData": {
+                "history": ["viewed", "saved"]}}}}), [])
+        self.assertEqual(find_price_history_lists(
+            {"props": {"pageProps": {}}}), [])
+
+    def test_display_price_string_entry_parses(self):
+        history = normalize_price_history([
+            {"date": "2026-09-01", "displayPrice": "£600,000"},
+            {"dateChanged": "2026-11-01", "price": 550000},
+        ])
+        self.assertEqual(len(history), 2)
+        self.assertEqual(history[0]["price"], 600000)
+        self.assertEqual(history[1]["date"], "2026-11-01")
+
+    def test_parse_detail_html_still_returns_detail_only(self):
+        detail = parse_detail_html(self._detail_html({
+            "priceHistory": [{"date": "2026-09-01", "price": 600000}],
+        }))
+        self.assertIsInstance(detail, dict)
+        self.assertEqual(len(detail["priceHistory"]), 1)
+
+    def test_outcome_constants_are_distinct_strings(self):
+        outcomes = {DETAIL_OUTCOME_OK, DETAIL_OUTCOME_NO_HISTORY,
+                    DETAIL_OUTCOME_PARSE_MISSED, DETAIL_OUTCOME_NO_NEXT_DATA,
+                    DETAIL_OUTCOME_LOAD_FAILED}
+        self.assertEqual(len(outcomes), 5)
 
 
 class TestDetailParsing(unittest.TestCase):

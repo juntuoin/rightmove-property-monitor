@@ -113,6 +113,27 @@ What is NOT verified yet (platform trial must confirm)
   LOS 403 is cookie-gating or exit-IP reputation is UNVERIFIED
   from here and stays the platform trial's job; nothing about it
   is guessed into the code beyond the warmed retry.
+  Round 4 (2026-11-28): the build 0.0.4 Manchester re-trial
+  DISPROVED the warmed retry — the LOS endpoint 403s even after
+  the homepage visit, so the residential 403 is exit-IP reputation
+  at the edge, not session-gating. Path 4 stays in the chain (one
+  cheap request, harmless) but nothing depends on it any more:
+  unmapped cities must pass ``locationIdentifier`` directly or
+  re-run with the UNBLOCKER proxy group. The built-in map grew
+  from 3 to 12 areas in round 4 — every new value read off a real
+  Rightmove search URL (see ``KNOWN_LOCATION_IDENTIFIERS``).
+  The same re-trial's London run (10 rows, all 8-digit numeric
+  ids) came back with ``priceHistory`` empty on all 10 rows, so
+  round 4 also adds detail-page diagnosis: every detail load is
+  now classified as loaded-with-history / loaded-but-no-history-
+  on-page / history-present-but-unparsed / failed-to-load, and
+  the run logs a per-item outcome plus a summary — the next
+  trial's logs, not a guess, will say which of the three it is.
+  The detail parser also gained a recursive fallback: if the
+  history list is not under the candidate key paths, any
+  priceHistory-like list anywhere in the detail ``__NEXT_DATA__``
+  is used (only lists that normalise to at least one priced entry
+  count, so unrelated arrays cannot false-positive).
 
 Scope note: this Actor covers property FOR SALE only (channel BUY).
 Rentals are a different search (different URL, weekly prices) and are
@@ -202,22 +223,59 @@ RESULT_COUNT_KEYS = (
 # STATION^1234, OUTCODE^... — an uppercase token, a caret, an id.
 LOCATION_IDENTIFIER_RE = re.compile(r"^[A-Z]+\^[A-Za-z0-9\-]+$")
 
-# Built-in area name -> locationIdentifier map (round 3, 2026-11-28).
-# These resolve with NO network call, so they work even when the
-# typeahead endpoints 403 (both LOS and legacy did so on the GB
-# residential proxy in the 2026-11-28 re-trial). ONLY identifiers
-# confirmed from a real measurement go here — do NOT add a city by
-# guessing its REGION number:
+# Built-in area name -> locationIdentifier map (round 3, 2026-11-28;
+# expanded to 12 areas in round 4, same rule). These resolve with NO
+# network call, so they work even when the typeahead endpoints 403
+# (both LOS and legacy did so on the GB residential proxy in the
+# 2026-11-28 re-trials). ONLY identifiers confirmed from a real
+# measurement go here — do NOT add a city by guessing its REGION
+# number:
 # * London REGION^87490 — ReefAPI live measurement 2026-08-27, and
 #   the Browser Use Rightmove skill field test 2026-10-23.
 # * Bristol REGION^219, Camden Town REGION^85262 — same skill field
 #   test 2026-10-23 (Bristol -> REGION^219, Camden Town ->
-#   REGION^85262). Keys are the normalised query (see
-#   _normalize_typeahead_query, lower-cased).
+#   REGION^85262).
+# * Round 4 (2026-11-28): each value below was read off a real
+#   Rightmove search URL surfaced by web search that day, whose
+#   page title names exactly that area — e.g.
+#   "Commercial properties for sale in Manchester City Centre |
+#   Rightmove" -> ...?locationIdentifier=REGION%5E94019... The
+#   identifier names the AREA, not the channel: the same REGION id
+#   is used across BUY / RENT / commercial search URLs, so a value
+#   read off a commercial search page is valid for the for-sale
+#   search too. Every value is REGION^<digits>, same format as the
+#   three round-3 entries (enforced by a unit test over the map).
+#   - Manchester REGION^904 ("Serviced offices or flexible
+#     workspaces to rent in Manchester"), Manchester City Centre
+#     REGION^94019 ("Commercial properties for sale in Manchester
+#     City Centre"), Birmingham REGION^162 ("Commercial properties
+#     for sale in Birmingham"), Edinburgh REGION^475 ("Offices to
+#     rent in Edinburgh"), Glasgow REGION^550 ("Commercial
+#     properties for sale in Glasgow"), Glasgow City Centre
+#     REGION^93616 ("Commercial properties to rent in Glasgow City
+#     Centre"), Leeds City Centre REGION^96885 ("Commercial
+#     properties to rent in Leeds City Centre"), Liverpool
+#     REGION^813 ("Warehouses for sale in Liverpool"), Liverpool
+#     City Centre REGION^94022 ("Commercial properties for sale in
+#     Liverpool City Centre").
+#   Deliberately NOT added: plain "Leeds" (no Leeds-city search URL
+#   surfaced, only Leeds City Centre) and "Edinburgh, City Of"
+#   (REGION^61464 — that is the council-area region, a different
+#   area from the city page's REGION^475). Keys are the normalised
+#   query (see _normalize_typeahead_query, lower-cased).
 KNOWN_LOCATION_IDENTIFIERS = {
     "london": "REGION^87490",
     "bristol": "REGION^219",
     "camden town": "REGION^85262",
+    "manchester": "REGION^904",
+    "manchester city centre": "REGION^94019",
+    "birmingham": "REGION^162",
+    "edinburgh": "REGION^475",
+    "glasgow": "REGION^550",
+    "glasgow city centre": "REGION^93616",
+    "leeds city centre": "REGION^96885",
+    "liverpool": "REGION^813",
+    "liverpool city centre": "REGION^94022",
 }
 
 GBP_RE = re.compile(r"[\d,]+")
@@ -681,11 +739,13 @@ def normalize_price_history(raw) -> list[dict]:
         price = parse_gbp_amount(
             entry.get("price") or entry.get("amount")
             or entry.get("newPrice") or entry.get("value")
+            or entry.get("displayPrice")
         )
         if price is None:
             continue
         date = _first_str(
             entry.get("date"), entry.get("changedDate"),
+            entry.get("dateChanged"), entry.get("priceChangeDate"),
             entry.get("effectiveDate"), entry.get("timestamp"),
         )
         label = _first_str(
@@ -961,8 +1021,12 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
     ``locationIdentifier`` input wins when given (the escape hatch
     when typeahead fails). A ``location`` that already looks like an
     identifier (``REGION^87490``) is used as-is. A ``location`` in
-    the built-in map (London / Bristol / Camden Town — each
-    confirmed from a real measurement) resolves with no network
+    the built-in map (12 areas — London, Bristol, Camden Town,
+    Manchester, Manchester City Centre, Birmingham, Edinburgh,
+    Glasgow, Glasgow City Centre, Leeds City Centre, Liverpool,
+    Liverpool City Centre; each confirmed from a real measurement
+    or a real Rightmove search URL, see
+    ``KNOWN_LOCATION_IDENTIFIERS``) resolves with no network
     call at all. Otherwise the Rightmove typeahead endpoint is
     queried in up to four ways, in order — a failure on one path
     is recorded and resolution moves on to the next, it never
@@ -983,19 +1047,21 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
        to rightmove.co.uk first, then ``fetch()`` from the page.
        (Fetching from the fresh page's about:blank URL fails CORS
        on every run — that is what killed the pre-round-1 trial.)
-    4. Warmed LOS retry (round 3): path 3 already navigated to the
-       homepage, so the browser context now holds whatever session
-       cookies Rightmove sets — retry the LOS endpoint through the
-       APIRequestContext once with those cookies in place. This is
-       the one combination the 2026-11-28 re-trial never tried
-       (LOS without cookies -> 403; legacy with cookies -> HTML
-       page), so it is a hypothesis, not a verified fix: whether
-       the LOS 403 on residential is cookie-gating or exit-IP
-       reputation cannot be told from a datacenter IP, where both
-       hosts 403 outright (Varnish Error 54113) regardless of
-       headers or cookies. If this path also 403s, the run fails
-       with all four attempts named in the error — the platform
-       trial is the only live check.
+    4. Warmed LOS retry (round 3, DISPROVEN in round 4): path 3
+       already navigated to the homepage, so the browser context
+       now holds whatever session cookies Rightmove sets — retry
+       the LOS endpoint through the APIRequestContext once with
+       those cookies in place. This was the one combination the
+       2026-11-28 build 0.0.3 re-trial never tried, so round 3
+       shipped it as a hypothesis. The build 0.0.4 Manchester
+       re-trial then tried it and it 403s too: the residential LOS
+       403 is exit-IP reputation at the edge, NOT session-gating.
+       The path stays in the chain — one cheap request, harmless
+       if the edge ever changes — but nothing depends on it: an
+       unmapped city that reaches this path will almost certainly
+       fail here too, and the error tells the buyer to pass
+       ``locationIdentifier`` directly or re-run with the UNBLOCKER
+       proxy group instead of hoping for a retry.
 
     Every path sends ``Accept: application/json`` — the LOS
     endpoint answers XML without it — and the response is checked
@@ -1105,10 +1171,16 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
     except Exception as exc:  # noqa: BLE001 - reported in the final error
         errors.append(f"same-origin fetch: {type(exc).__name__}: {exc}")
 
-    # Path 4: warmed LOS retry (round 3 — see the docstring). Path 3
-    # already navigated to the homepage, so this re-uses the warmed
-    # session; no second navigation. Only runs when an APIRequestContext
-    # exists — without one there is nothing to retry through.
+    # Path 4: warmed LOS retry (round 3 — see the docstring).
+    # DISPROVEN on the platform in round 4 (2026-11-28, build
+    # 0.0.4 Manchester re-trial: warmed retry also 403s — the 403
+    # is exit-IP reputation, not session-gating). Kept as a cheap
+    # fourth attempt only; the error hint below, not this path, is
+    # the real way out for an unmapped city (direct identifier or
+    # the UNBLOCKER proxy group). Path 3 already navigated to the
+    # homepage, so this re-uses the warmed session; no second
+    # navigation. Only runs when an APIRequestContext exists —
+    # without one there is nothing to retry through.
     if api_request is not None:
         source = (
             "warmed API request (los.rightmove.co.uk typeahead, "
@@ -1136,10 +1208,18 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
 
     hint = (
         "Built-in identifiers cover London (REGION^87490), Bristol "
-        "(REGION^219) and Camden Town (REGION^85262) — those never need "
+        "(REGION^219), Camden Town (REGION^85262), Manchester "
+        "(REGION^904), Manchester City Centre (REGION^94019), "
+        "Birmingham (REGION^162), Edinburgh (REGION^475), Glasgow "
+        "(REGION^550), Glasgow City Centre (REGION^93616), Leeds "
+        "City Centre (REGION^96885), Liverpool (REGION^813) and "
+        "Liverpool City Centre (REGION^94022) — those never need "
         "typeahead. Otherwise pass locationIdentifier directly, e.g. "
         "'REGION^87490' for London "
-        "(find it in a Rightmove search URL in your browser)."
+        "(find it in a Rightmove search URL in your browser), or "
+        "re-run with apifyProxyGroups UNBLOCKER (the residential "
+        "exit IP is flagged at the edge — the warmed-session retry "
+        "was disproven on the platform 2026-11-28, build 0.0.4)."
     )
     if no_match_sources and not errors:
         raise ValueError(
@@ -1173,6 +1253,15 @@ def parse_detail_next_data(data) -> dict:
     * soldPrice: propertyData.soldPrice(.amount) / .soldPrices[0]
     * tenure: propertyData.tenure(.tenureType) / .tenureType
     * sizeSqft: propertyData.size / .floorArea (see ``_size_sqft``)
+
+    Round 4 (2026-11-28): when none of the candidate paths yields
+    a history, ``find_price_history_lists`` is tried as a fallback
+    — a priceHistory-like list nested anywhere else in the detail
+    ``__NEXT_DATA__`` (the candidate paths above were never
+    verified against a real detail page; the London re-trial came
+    back with priceHistory empty on all 10 rows and the logs could
+    not say why). Only lists that normalise to at least one priced
+    entry count, so unrelated arrays cannot false-positive.
     """
     out = {
         "description": None,
@@ -1238,7 +1327,164 @@ def parse_detail_next_data(data) -> dict:
             )
         if out["sizeSqft"] is None:
             out["sizeSqft"] = _size_sqft(node)
+    if not out["priceHistory"]:
+        # Recursive fallback (round 4): the history list may live
+        # under a nesting the candidate paths above never guessed.
+        # Takes the longest normalised list found anywhere in the
+        # detail JSON; lists that normalise to nothing are ignored.
+        found = find_price_history_lists(data)
+        if found:
+            out["priceHistory"] = max(found, key=len)
     return out
+
+
+# Keys that can hold a price-history list. "history" on its own is
+# generic, so the recursive finder below only accepts a list under
+# one of these keys when it normalises to at least one priced entry.
+PRICE_HISTORY_KEYS = ("priceHistory", "priceChanges", "priceChangeHistory", "history")
+
+
+def find_price_history_lists(data) -> list[list[dict]]:
+    """Every priceHistory-like list anywhere in parsed JSON.
+
+    Walks the whole ``__NEXT_DATA__`` tree; a list under a
+    ``PRICE_HISTORY_KEYS`` key counts only when
+    ``normalize_price_history`` turns it into >= 1 priced entry.
+    Returns the normalised lists (longest first). Empty when the
+    page carries no history-shaped data at all — that is itself a
+    diagnosis (see ``diagnose_detail_page``), not an error.
+    """
+    found: list[list[dict]] = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in PRICE_HISTORY_KEYS and isinstance(value, list):
+                    normalised = normalize_price_history(value)
+                    if normalised:
+                        found.append(normalised)
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(data)
+    found.sort(key=len, reverse=True)
+    return found
+
+
+def _find_history_key_paths(data) -> list[str]:
+    """Dotted paths of every PRICE_HISTORY_KEYS key in the JSON.
+
+    Presence-only (any value type): used by the diagnosis to tell
+    "the page has no history keys at all" from "history-shaped data
+    is present but nothing parsed out of it".
+    """
+    paths: list[str] = []
+
+    def walk(node, prefix: str):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                path = f"{prefix}.{key}" if prefix else str(key)
+                if key in PRICE_HISTORY_KEYS:
+                    paths.append(path)
+                walk(value, path)
+        elif isinstance(node, list):
+            for i, item in enumerate(node):
+                walk(item, f"{prefix}[{i}]")
+
+    walk(data, "")
+    return paths
+
+
+# Detail-page outcomes (round 4, 2026-11-28). The London re-trial
+# (build 0.0.4, 10 rows) came back with priceHistory empty on all
+# 10 rows and the logs could not distinguish these three cases —
+# now every detail load is classified so the next trial's logs can:
+#   detail_load_failed ......... page never became a real page
+#                                (challenge / timeout / exception)
+#   detail_no_next_data ........ page loaded but __NEXT_DATA__ is
+#                                missing or unparsable
+#   detail_no_history_on_page .. page + __NEXT_DATA__ loaded, but
+#                                no history key exists anywhere in
+#                                the JSON (the page genuinely has
+#                                no price history to show)
+#   detail_history_parse_missed  history-shaped data IS present
+#                                but nothing normalised out of it
+#                                (wrong entry shape — the parser,
+#                                not the page, is the gap)
+#   detail_history_ok .......... >= 1 history entry parsed
+DETAIL_OUTCOME_OK = "detail_history_ok"
+DETAIL_OUTCOME_NO_HISTORY = "detail_no_history_on_page"
+DETAIL_OUTCOME_PARSE_MISSED = "detail_history_parse_missed"
+DETAIL_OUTCOME_NO_NEXT_DATA = "detail_no_next_data"
+DETAIL_OUTCOME_LOAD_FAILED = "detail_load_failed"
+
+
+def diagnose_detail_page(html_text: str) -> dict:
+    """Classify one detail page for the priceHistory diagnosis.
+
+    Returns {"next_data_present", "html_length",
+    "property_node_found", "history_key_hits" (dotted key paths),
+    "history_lists_found", "history_entries_raw",
+    "history_parsed", "outcome"}. Never raises: unparseable input
+    is outcome ``detail_no_next_data``, never a crash.
+    """
+    diagnosis = {
+        "next_data_present": False,
+        "html_length": len(html_text or ""),
+        "property_node_found": False,
+        "history_key_hits": [],
+        "history_lists_found": 0,
+        "history_entries_raw": 0,
+        "history_parsed": 0,
+        "outcome": DETAIL_OUTCOME_NO_NEXT_DATA,
+    }
+    data = _extract_next_data(html_text or "")
+    if data is None:
+        return diagnosis
+    diagnosis["next_data_present"] = True
+    page_props = data.get("props", {}).get("pageProps", {}) if isinstance(data.get("props"), dict) else {}
+    diagnosis["property_node_found"] = any(
+        isinstance(page_props.get(key), dict)
+        for key in ("propertyData", "property", "data")
+    ) or bool(page_props)
+    key_paths = _find_history_key_paths(data)
+    diagnosis["history_key_hits"] = key_paths
+    found = find_price_history_lists(data)
+    diagnosis["history_lists_found"] = len(found)
+    # What the output actually carries: the longest normalised list
+    # (parse_detail_next_data takes max(found, key=len)).
+    diagnosis["history_parsed"] = len(found[0]) if found else 0
+
+    def _count_raw(node):
+        if isinstance(node, dict):
+            total = 0
+            for key, value in node.items():
+                if key in PRICE_HISTORY_KEYS and isinstance(value, list):
+                    total += len(value)
+                else:
+                    total += _count_raw(value)
+            return total
+        if isinstance(node, list):
+            return sum(_count_raw(item) for item in node)
+        return 0
+
+    diagnosis["history_entries_raw"] = _count_raw(data)
+    if diagnosis["history_parsed"] > 0:
+        diagnosis["outcome"] = DETAIL_OUTCOME_OK
+    elif key_paths:
+        diagnosis["outcome"] = DETAIL_OUTCOME_PARSE_MISSED
+    else:
+        diagnosis["outcome"] = DETAIL_OUTCOME_NO_HISTORY
+    return diagnosis
+
+
+def parse_detail_html_with_diagnosis(html_text: str) -> tuple[dict, dict]:
+    """(detail fields, diagnosis) for one detail page's HTML."""
+    detail = parse_detail_html(html_text)
+    return detail, diagnose_detail_page(html_text)
 
 
 def parse_detail_html(html_text: str) -> dict:
@@ -1628,22 +1874,72 @@ async def run_browser(actor_input: dict, push, log) -> dict:
 
             collected = collected[:max_items] if max_items else collected
 
+            detail_counts = {
+                "attempted": 0,
+                "loaded": 0,
+                "with_history": 0,
+                "no_history": 0,
+                "parse_missed": 0,
+                "no_next_data": 0,
+                "failed": 0,
+            }
             if fetch_details:
                 for item in collected:
                     if not item.get("listingUrl"):
                         continue
+                    detail_counts["attempted"] += 1
                     try:
                         html_text, title, _status, _saw = await _load_real_page(
                             page, item["listingUrl"], poll_seconds
                         )
                         if _is_real_page(html_text, title) and not _challenge_present(html_text, title):
-                            enrich_from_detail(item, parse_detail_html(html_text))
+                            detail_counts["loaded"] += 1
+                            detail, diagnosis = parse_detail_html_with_diagnosis(html_text)
+                            enrich_from_detail(item, detail)
+                            outcome = diagnosis["outcome"]
+                            if outcome == DETAIL_OUTCOME_OK:
+                                detail_counts["with_history"] += 1
+                            elif outcome == DETAIL_OUTCOME_NO_HISTORY:
+                                detail_counts["no_history"] += 1
+                            elif outcome == DETAIL_OUTCOME_PARSE_MISSED:
+                                detail_counts["parse_missed"] += 1
+                            else:  # detail_no_next_data
+                                detail_counts["no_next_data"] += 1
+                            log(
+                                f"detail {item['id']}: {outcome} "
+                                f"(next_data={diagnosis['next_data_present']}, "
+                                f"history_keys={diagnosis['history_key_hits']}, "
+                                f"history_lists={diagnosis['history_lists_found']}, "
+                                f"raw_entries={diagnosis['history_entries_raw']}, "
+                                f"parsed={diagnosis['history_parsed']})"
+                            )
                         else:
-                            log(f"detail page not real for {item['id']}, keeping list data")
+                            detail_counts["failed"] += 1
+                            log(
+                                f"detail {item['id']}: {DETAIL_OUTCOME_LOAD_FAILED} "
+                                f"(page not real or challenge, keeping list data)"
+                            )
                     except Exception as exc:  # noqa: BLE001 - one bad detail must not kill the run
-                        log(f"detail failed {item['listingUrl']}: {exc}")
+                        detail_counts["failed"] += 1
+                        log(f"detail {item['id']}: {DETAIL_OUTCOME_LOAD_FAILED} ({exc})")
                     if delay_s:
                         await asyncio.sleep(delay_s)
+                # One summary line so the trial log answers, at a
+                # glance, why priceHistory is empty (round 4): if
+                # no_history dominates, the pages genuinely carry no
+                # history; if parse_missed dominates, the parser is
+                # the gap; if failed/no_next_data dominates, the
+                # loads are the gap — not the parser.
+                log(
+                    "details: "
+                    f"{detail_counts['attempted']} attempted, "
+                    f"{detail_counts['loaded']} loaded, "
+                    f"{detail_counts['with_history']} with priceHistory>0, "
+                    f"{detail_counts['no_history']} loaded but no history on page, "
+                    f"{detail_counts['parse_missed']} history present but unparsed, "
+                    f"{detail_counts['no_next_data']} loaded but no __NEXT_DATA__, "
+                    f"{detail_counts['failed']} failed to load"
+                )
         finally:
             await page.close()
             if context is not None:
@@ -1656,6 +1952,13 @@ async def run_browser(actor_input: dict, push, log) -> dict:
         "pagesLoaded": pages_loaded,
         "resultCount": result_count,
         "locationIdentifier": location_id,
+        "detailsAttempted": detail_counts["attempted"],
+        "detailsLoaded": detail_counts["loaded"],
+        "detailsWithHistory": detail_counts["with_history"],
+        "detailsNoHistory": detail_counts["no_history"],
+        "detailsParseMissed": detail_counts["parse_missed"],
+        "detailsNoNextData": detail_counts["no_next_data"],
+        "detailsFailed": detail_counts["failed"],
     }
 
 

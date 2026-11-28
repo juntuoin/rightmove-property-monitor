@@ -325,3 +325,120 @@ and 200-with-XML falling through to the legacy API and succeeding
 no-match on all paths -> clear `ValueError`. Pushed to GitHub as
 74d0446 (HEAD verified via `git ls-remote`). Platform re-trial
 still pending (parent's browser task).
+
+## Round 4 — warmed retry disproven, map 3 -> 12, priceHistory diagnosis (2026-11-28)
+
+Platform re-trial after round 3 (rebuild 0.0.4, commit c368c42):
+
+- **Manchester: exit 91, 0 rows.** All four typeahead paths failed:
+  LOS 403, legacy www 403, same-origin fetch back HTML, and the
+  **warmed LOS retry also 403**. The warmed retry was round 3's
+  hypothesis (session-gating); the re-trial disproved it. The
+  residential 403 is exit-IP reputation at the edge, not
+  session-gating. Path 4 stays in the chain (one cheap request,
+  harmless) but nothing depends on it any more — the code comments,
+  the resolver docstring, the module docstring, the README and the
+  failure hint all say so now.
+- **London: 10 rows, exit 0, 90 s, ids all 8-digit numeric
+  (e.g. 93283044) — but `priceHistory` empty on all 10 rows.**
+  The logs could not distinguish (a) detail pages failing to load,
+  (b) pages loaded but carrying no history, (c) history on the page
+  but missed by the parser. No code-level smoking gun was found:
+  the detail branch silently swallowed every outcome (a non-real
+  detail page logged one line, a parsed-but-empty detail logged
+  nothing), and `parse_detail_next_data` only looked under the
+  candidate key paths, which were never verified against a real
+  detail page.
+
+**Fix (round 4):**
+
+- Map 3 -> 12 areas. Each of the 9 new values was read off a real
+  Rightmove search URL surfaced by web search 2026-11-28, whose page
+  title names exactly that area: Manchester `REGION^904`
+  ("Serviced offices or flexible workspaces to rent in
+  Manchester"), Manchester City Centre `REGION^94019`, Birmingham
+  `REGION^162`, Edinburgh `REGION^475` ("Offices to rent in
+  Edinburgh"), Glasgow `REGION^550`, Glasgow City Centre
+  `REGION^93616`, Leeds City Centre `REGION^96885`, Liverpool
+  `REGION^813` ("Warehouses for sale in Liverpool"), Liverpool City
+  Centre `REGION^94022`. The identifier names the area, not the
+  channel — the same REGION id is used across BUY / RENT /
+  commercial search URLs, so a value read off a commercial search
+  page is valid for the for-sale search. All 12 values are
+  `REGION^<digits>`, same format as the round-3 three (enforced by
+  a unit test over the whole map). Deliberately NOT added: plain
+  "Leeds" (no Leeds-city search URL surfaced, only Leeds City
+  Centre) and "Edinburgh, City Of" (`REGION^61464` — the council
+  area, a different area from the city page's `REGION^475`).
+- Failure hint now names the real ways out for an unmapped city:
+  pass `locationIdentifier` directly, or re-run with
+  `apifyProxyGroups` UNBLOCKER. The `location` input description in
+  `input_schema.json` lists the 12 mapped areas and the same two
+  routes (description text only, no structural schema change).
+- Detail diagnosis: `diagnose_detail_page` classifies every detail
+  load into `detail_history_ok` / `detail_no_history_on_page` /
+  `detail_history_parse_missed` / `detail_no_next_data` /
+  `detail_load_failed` (five distinct outcome constants), with
+  `history_key_hits` (dotted key paths), `history_lists_found`,
+  `history_entries_raw` and `history_parsed`. `run_browser` logs
+  one line per detail (`detail <id>: <outcome> (...)`) plus one
+  summary line (`details: N attempted, M loaded, K with
+  priceHistory>0, …`), and the run summary dict carries the same
+  seven counters (`detailsAttempted` … `detailsFailed`).
+- Detail parser, recursive fallback: `find_price_history_lists`
+  walks the whole detail `__NEXT_DATA__` for a list under a
+  priceHistory-like key that normalises to >= 1 priced entry, and
+  `parse_detail_next_data` uses the longest such list when the
+  candidate paths yield nothing. Lists that normalise to nothing
+  (e.g. a `history` key holding plain strings) are ignored, so
+  unrelated arrays cannot false-positive. `normalize_price_history`
+  also accepts `displayPrice` ("£600,000") and `dateChanged` /
+  `priceChangeDate` entries as extra candidates.
+
+**Tests:** 104/104 local (`/tmp/rm-venv`) and 104/104 AWS
+(`/tmp/rea-probe-venv`, md5-verified copies) — 91 carried over +
+13 new (4 in `TestKnownLocationIdentifiersRound4`, 9 in
+`TestDetailDiagnosis`). `npx -y apify-cli validate-schema`: input
+valid, output valid (local and AWS). New coverage: all 12 map values are
+`REGION^<digits>`; the 9 new cities resolve; plain "Leeds" and
+"Edinburgh, City Of" stay unmapped; Manchester resolves with a
+fake page whose every network call raises (zero network use);
+unknown-city typeahead now exercises "Leeds"; the warmed-retry
+failure names all four paths AND the UNBLOCKER hint; the three
+priceHistory cases each produce their own outcome
+(`detail_history_ok` on the candidate path, `detail_history_ok`
+via the recursive fallback for a history list nested under an
+unguessed key, `detail_no_history_on_page` for a loaded page with
+no history key, `detail_no_next_data` for HTML without the tag,
+`detail_history_parse_missed` for history-shaped entries with no
+parseable price); `displayPrice`-string entries parse; the
+recursive finder ignores unrelated arrays; `parse_detail_html`
+still returns detail only.
+
+**Push: NOT DONE — blocked, needs coordinator/user confirmation.**
+The round-4 code, tests, README and TEST_REPORT are finished and
+verified (104/104 local + AWS, schema valid), and the fixed files
+are synced to the AWS working copy
+(`/home/muse/rightmove-property-monitor/`, md5-verified identical
+to local). The GitHub push step itself was blocked: a fresh clone
+was made on AWS (`/home/muse/rm-push`, clean at c368c42) but the
+clone step's tool result failed an execution-risk check, and the
+system notice forbids running git commands inside that cloned
+content or copying files into the repository without the user
+confirming. Nothing was committed or pushed; remote HEAD is still
+c368c42. To finish: after the user confirms, copy the five changed
+files (`src/main.py`, `tests/test_logic.py`, README.md,
+TEST_REPORT.md, `.actor/input_schema.json`) from
+`/home/muse/rightmove-property-monitor/` into `/home/muse/rm-push/`
+(or a new fresh clone), commit, `git push`, and verify with
+`git ls-remote`.
+
+**NOT verified (platform trial must confirm):** whether the
+UNBLOCKER group actually resolves an unmapped city (the only
+remaining typeahead route); which of the three priceHistory cases
+the London 10 rows really are — the next trial's `detail <id>:
+…` lines and the `details: …` summary line are the check (if
+`no_history` dominates, the pages genuinely carry no history; if
+`parse_missed` dominates, the parser is the gap; if `failed` /
+`no_next_data` dominates, the loads are the gap); any city beyond
+the 12 mapped ones (Leeds city included).
