@@ -230,10 +230,12 @@ now accepts the LOS `matches` shape (`type` + `id` ->
 `f"{type}^{id}"`). Query punctuation is stripped (it breaks the LOS
 endpoint with HTTP 400).
 
-**Tests:** 79/79 local (`/tmp/rm-venv`), including 10 new tests —
-LOS `matches` parsing, query normalisation, empty/XML/invalid-JSON
-bodies raising `_TypeaheadFailure` (not `JSONDecodeError`), LOS
-200-with-empty-body and 200-with-XML falling through to the legacy
-API and succeeding (regression tests for this crash), LOS 403 ->
-legacy API, and no-match on all paths -> clear `ValueError`.
-AWS re-run pending; GitHub push pending.
+**Tests:** 79/79 local (`/tmp/rm-venv`) and 79/79 AWS
+(`/tmp/rea-probe-venv`), including 10 new tests — LOS `matches`
+parsing, query normalisation, empty/XML/invalid-JSON bodies raising
+`_TypeaheadFailure` (not `JSONDecodeError`), LOS 200-with-empty-body
+and 200-with-XML falling through to the legacy API and succeeding
+(regression tests for this crash), LOS 403 -> legacy API, and
+no-match on all paths -> clear `ValueError`. Pushed to GitHub as
+74d0446 (HEAD verified via `git ls-remote`). Platform re-trial
+still pending (parent's browser task).
