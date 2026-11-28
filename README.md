@@ -13,9 +13,10 @@ Rightmove”：
 
 - 输入一个区域（如 London）+ 筛选，返回当前在售房源：价格、房型、
   卧室/浴室、面积、tenure、链接；
-- `fetchDetails` 开时（默认开），每条房源补详情页的价格变动历史
-  （`priceHistory`）、首次挂牌价（`originalPrice`，降价时才有值）、
-  完整描述、Land Registry 成交价（`soldPrice`，页面有才有）；
+- 纯列表模式（list-only，第十二轮，2026-11-28，用户已定）：详情页
+  不再抓——第十一轮补跑证明它没有任何价格历史数据源；`priceHistory`
+  恒为 `[]`、`originalPrice` 恒为 null，`description` / `soldPrice` /
+  `tenure` / `sizeSqft` 只有搜索页 payload 里带才有值（通常没有）；
 - `onlyNew` 开时，记住 id → 上次价，只推新房源与变价房源到
   webhook / Slack / Telegram —— 降价提醒是产品本身，不是附加功能。
 
@@ -73,44 +74,14 @@ v0.1.0 不做。
   门控；代码里第 4 路还留着（一次廉价请求，显式 30 秒超时），但不要再
   指望它。typeahead 解析器同时接受 JSON 与 XML（Round 5）：先按
   content-type 分流，再按内容嗅探兜底。
-- 详情诊断（Round 4，Round 5 补齐失败分支）：每次详情加载都会在日志里记一行 outcome
-  （`detail <id>: detail_history_ok / detail_no_history_on_page /
-  detail_history_parse_missed / detail_no_next_data /
-  detail_load_failed`，附 `history_keys / history_lists / raw_entries /
-  parsed`），跑完再记一行 `details: …` 汇总。London 复试 10 条
-  priceHistory 全空的原因，下一轮试跑看这两行日志就能定性，不用再猜。
-  Round 5 之前加载失败的那行只有 outcome、没有诊断字段（构建 0.0.5 的
-  10 条全是 `detail_load_failed` + goto 报错原文），现在失败分支也记
-  同样字段（`next_data=False`、空 history 字段、`parsed=0`）。**诊断只在
-  运行日志里，不在数据集行里**（Round 6 代码核实：`diagnose_detail_page` /
-  `_failed_detail_diagnosis` 的字典只传给 `log(_format_detail_log(...))`，
-  `normalize_property` / `enrich_from_detail` 从不把诊断键写进输出行，
-  所以数据集 18 字段里没有 `detailOutcome` / `failureClass` 这类字段；
-  每轮汇总计数 `detailsAttempted / detailsLoaded / detailsFailed …`
-  在运行返回的 summary 对象里，不在行里）。Round 6 失败行再多记浏览器
-  存活探针（`browser_alive=…`, `page_closed=…`），下一轮日志能分清浏览
-  器死了还是只有页面死了。Round 8 每行非真实详情再附证据后缀（HTTP
-  状态、标题、html_len、saw_challenge）；Round 9 补上 0.0.8 复试暴露的
-  漏接：证据后缀只接了挑战分支和 else 分支，10 条全走 loaded 分支
-  （页面带价 + Rightmove 标题、但无 `__NEXT_DATA__`）的那行反而没有
-  后缀——现在每条详情行都有后缀，另加 `next_data_substring`（字面
-  `__NEXT_DATA__` 是否在 HTML 里出现过）以区分“标签在但解析不到”
-  与“页面根本没有数据标签”；`_NEXT_DATA_RE` 改为属性顺序容忍
-  （`type` 在 `id` 前的 script 标签也能解析）。每推一行记一条
-  `pushed <id>`，日志里的 pushed 行数须等于行数（流式推送的直接证据；
-  0.0.9 复试已确认：后缀每次都出现，`next_data_substring=false`、
-  html 40–89 万字节——详情页是真实大页面、但确实没有
-  `__NEXT_DATA__` 标签）。Round 10 无 `__NEXT_DATA__` 的详情再多记
-  一行 `page-structure`（script 总数、JSON-LD 类型、最大内联脚本的
-  长度与 JSON 种类及顶层键、已知标记有无），用来定位数据到底在哪个
-  载体里；Round 11 把这行压到 300 字符以内（第十轮平台截断了超长行，
-  `contains` 证据被截掉），并给详情页加响应嗅探（默认开，
-  `sniffDetailResponses`）：详情加载期间的 JSON 响应只记一行
-  `api-response <host+path> keys=[…]`，判断数据是否走后期 API 回来；
-  解析本身仍只读 `__NEXT_DATA__`，不猜新载体。
-  预算耗尽后补推的标 `(unenriched: stage budget exhausted)`）。
-  详情解析另加递归回退：价格历史不在候选键路径下时，全文搜
-  `__NEXT_DATA__` 里任何能归一化出带价条目的 history 列表。
+- 详情页诊断史（Round 4–11）→ 第十二轮定论：十轮复试、五种诊断手
+  段（outcome 分类、证据后缀、page-structure 行、响应嗅探）最终证明
+  详情页没有任何价格历史数据源——无 `__NEXT_DATA__`、无 JSON-LD、
+  无带历史键的 JSON 块、无业务接口（嗅探到的只有 OneTrust 同意端
+  点），DOM 文字里 reduced on 只覆盖 1/5。用户已定改走纯列表模
+  式：详情抓取阶段整个去掉，`fetchDetails` / `sniffDetailResponses`
+  输入已删，`priceHistory` 恒为 `[]`。完整证据链见 TEST_REPORT.md
+  第十、十一、十二轮。
 
 | 输入 | 说明 |
 |---|---|
@@ -121,8 +92,6 @@ v0.1.0 不做。
 | `sortBy` | 下拉：`""` 站内默认、`6` 最新、`10` 价升、`11` 价降（映射未实页核实，见下） |
 | `maxItems` | 默认 50，去重+筛选之后数 |
 | `maxPagesPerSearch` | 默认 0 = 不限（到 maxItems 或末页为止）；1 = 只第一页 |
-| `fetchDetails` | 默认 true；关了则 description / priceHistory / soldPrice / tenure / sizeSqft 为空 |
-| `sniffDetailResponses` | 默认 true；详情页 JSON 响应嗅探（诊断用，只记 URL + 顶层键，不存 body、不影响解析），关了少记几行日志 |
 | `onlyNew` / `resetState` | 增量开关；KV store `rightmove-property-state` 存 id → 上次价 |
 | `pollSeconds` | 默认 90，每页等真实页的最长轮询 |
 | `proxyConfiguration` | Apify Proxy 标准字段；默认住宅组 GB 出口 |
@@ -142,12 +111,23 @@ priceHistory, soldPrice, description, scrapedAt
 - `title` = display address（Rightmove 卡片标题就是地址，站上没有单独
   的 title 字段）。
 - `currency` 恒为 `GBP`（只做英国在售）。
-- `originalPrice` 只有降价时才有值（价格历史最早一条 > 现价）；无历史
-  或无降价时为 null，不是现价。
-- `priceHistory` = `[{date, price, label}]` 数组，无则 `[]`。
-- `soldPrice` = 详情页 Land Registry 成交价（页面有才有），无则 null。
-- `description` / `tenure` / `sizeSqft` 只有 `fetchDetails` 开且详情页
-  有该数据时才有值。
+- `originalPrice` 恒为 null —— 没有价格历史可推导（见下）。
+- `priceHistory` 恒为 `[]` —— 不是抓取失败，是站点详情页没有价格
+  历史数据源（见下）。
+- `soldPrice` 只有搜索页 payload 里带才有值（通常没有），无则 null。
+- `description` / `tenure` / `sizeSqft` 只有搜索页 payload 里带才
+  有值（通常没有）；详情页不再抓。
+
+**纯列表模式（list-only，第十二轮，2026-11-28，用户已定）**：第十一轮
+补跑（构建 0.0.13，住宅代理，伦敦 5 条，59 秒）证明详情页拿不到价格
+历史——5 条详情页全部完整取证：无 `__NEXT_DATA__`、无 JSON-LD、最大
+的内联脚本全是 JS 代码、10 个标记里只有 `propertyData=true`（仅 1 条
+有 DOM 文字 "reduced on"）；响应嗅探到的全部是 OneTrust cookie 同意
+端点，没有任何一条 Rightmove 业务接口。结论：价格历史不在详情页的
+任何结构化载体里，DOM 文字提取覆盖率只有 1/5、不做。`fetchDetails`
+与 `sniffDetailResponses` 两个输入已从 schema 删除，详情页抓取阶段
+整个去掉；`priceHistory` 字段保留在输出里恒为空数组（下游兼容），
+`originalPrice` 恒为 null。证据原文见 TEST_REPORT.md 第十一、十二轮。
 - 翻页：`index` 参数，0 / 24 / 48 …；一页 < 24 条即末页；
   `resultCount` 若能读到也用于停页判断。
 
@@ -173,15 +153,17 @@ priceHistory, soldPrice, description, scrapedAt
 3. **`propertyTypes` / `minPrice` / `maxPrice` / `minBedrooms` 参数名**：
    同样未实页核实；即使服务端参数名错了，客户端二次筛选保证输出不错，
    但会丢覆盖量 —— 试跑时核对返回条数是否符合预期。
-4. **详情页 `__NEXT_DATA__` 形状**：价格历史、soldPrice、tenure、面积的
-   键路径全是候选路径（代码里列清了），从未在真实详情页上验证过。
-   2026-11-28 London 复试：10 条 `priceHistory` 全空。Round 4 已加
-   诊断（每条详情一行 outcome + 跑完一行 `details: …` 汇总，见上）与
-   递归回退（history 列表嵌在意外位置也能找到），Round 5 补齐了失败
-   分支的诊断字段（构建 0.0.5 的 10 条全是 `detail_load_failed` 且
-   没有诊断字段，原因是 goto 时浏览器/上下文已关闭）。下一轮试跑先看这两
-   行日志定性：`no_history` 占多数 = 页上真没历史；`parse_missed` 占
-   多数 = 解析器是缺口；`failed` / `no_next_data` 占多数 = 加载是缺口。
+4. **详情页价格历史 —— 已定性：拿不到，改走纯列表模式（第十二轮，
+   2026-11-28，用户已定）**：第十一轮补跑（构建 0.0.13，住宅代理，
+   伦敦 5 条）5 条详情页 page-structure 行全部完整：`ld=[]`、最大内联
+   脚本全是 JS 代码、10 个标记里只有 `propertyData=true`（仅 1 条有
+   "reduced on"）；api-response 嗅探到的全部是 OneTrust cookie 同意端
+   点，无任何 Rightmove 业务接口；priceHistory 0/5。结论：详情页无
+   `__NEXT_DATA__`、无 JSON-LD、无带历史键的 JSON 块、无业务接口；
+   DOM 文字提取只覆盖 1/5，不做。`priceHistory` 恒为 `[]`，
+   `originalPrice` 恒为 null，`fetchDetails` / `sniffDetailResponses`
+   输入已删，详情抓取阶段整个去掉。证据原文见 TEST_REPORT.md
+   第十一、十二轮。
 5. **typeahead 端点**（`los.rightmove.co.uk/typeahead?query=…&limit=10&exclude=STREET`，
    2026-11-28 第二轮修复后主路径；旧 `www…/typeahead/uknostreet/<query>.json` 仅作回落）：
    住宅代理下 LOS 与旧端点双双 403（2026-11-28 两轮复试），**暖会话重试
@@ -208,6 +190,7 @@ priceHistory, soldPrice, description, scrapedAt
 2. Console（heralded_variety）从 Git 导入，自动构建第一时间改 Manual
    builds，手动构建一次，内存 2048 MB，超时 900 秒。
 3. 试跑输入用 `test-input.json`（London、2 卧、£300k–£600k、sortBy 6、
-   maxItems 10、详情开），只跑一次最小规模。
+   maxItems 10），只跑一次最小规模。
 4. 验收：数据集 10 行、id 首列无重复、价格逐条与原页面对照、
-   `priceHistory` / `originalPrice` 空值率、上面 6 项未核实逐项确认。
+   `priceHistory` 全空、`originalPrice` 全 null（预期内，第十二轮已
+   定）、上面 6 项未核实逐项确认。

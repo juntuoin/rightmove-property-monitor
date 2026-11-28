@@ -3,9 +3,122 @@
 Full-Actor development, workflow stages 0–6 only. Local code:
 `~/workspace/apify/rightmove-property-monitor/` (also on AWS at
 `/home/muse/rightmove-property-monitor/`, md5-verified copy).
-**GitHub repo does NOT exist yet** (user creates it later); no push,
-no Console import, no build, no publish, no Monetization, no pricing,
-no paid platform trial run.
+GitHub repo `juntuoin/rightmove-property-monitor` (user-created);
+pushes go through AWS `git push`. No Console import, no build, no
+publish, no Monetization, no pricing, no paid platform trial run
+in this task.
+
+## Round 12 — list-only: detail stage deleted (2026-11-28, user decided)
+
+**The verdict (round-11 make-up run, build 0.0.13, Run
+5oJdyh1u6pbFDz556, Succeeded, 59s, $0.069, 5 rows, residential GB):**
+the search page loaded in ~7s (the previous round's 90s goto timeout
+was the UNBLOCKER proxy group, not the site — the run before it had
+kept the saved UNBLOCKER proxy config and only changed the country).
+All five detail pages were real (HTTP 200, property titles, 400–890 KB)
+yet carried no price-history data source at all:
+
+- `page-structure` lines, all five complete, no `[line-too-long]`
+  truncation (the round-11 slimming worked):
+  - 172053161: `page-structure n=26 ld=[] big=112840/js,80284/js,29589/js
+    contains={priceHistory=false,priceChanges=false,priceChangeHistory=false,
+    soldPrice=false,propertyData=true,__next_f=false,application/ld+json=false,
+    price history=false,reduced on=true,added on=false}`
+  - 95948394: `page-structure n=17 ld=[] big=99068/js,29589/js,4087/js
+    contains={…same except reduced on=false, added on=false}`
+  - 95948124: `page-structure n=18 ld=[] big=99640/js,80283/js,29589/js
+    contains={…same, reduced on=false, added on=false}`
+  - 95948115: `page-structure n=18 ld=[] big=102650/js,80283/js,29589/js
+    contains={…same, reduced on=false, added on=false}`
+  - 92910783: `page-structure n=17 ld=[] big=108810/js,29589/js,4087/js
+    contains={…same, reduced on=false, added on=false}`
+  - Common to all five: `ld=[]` (no JSON-LD at all); the largest inline
+    scripts are all JS code (`/js`, no JSON object); of the ten markers
+    only `propertyData=true`; "reduced on" true on ONE listing only
+    (172053161), "added on" false on all five.
+- `api-response` lines after each detail load: **every sniffed response
+  is a OneTrust cookie-consent endpoint** — `cdn.cookielaw.org/consent/…`
+  (keys: CookieSPAEnabled, CookieSameSiteNoneEnabled, …) and
+  `geolocation.onetrust.com/cookieconsentpub/v1/geo/location` (keys:
+  country, state, stateName, continent). **Not one Rightmove business
+  API response.** The sniffing itself worked (lines appeared); there is
+  simply no listing/history API to sniff.
+- `priceHistory` 0/5. Summary line: `details: 5 attempted, 5 loaded,
+  0 with priceHistory>0, 0 loaded but no history on page, 0 history
+  present but unparsed, 5 loaded but no __NEXT_DATA__, 0 challenged,
+  0 failed to load`.
+
+Per the round-11 fork table this is the last branch — "none of the
+above → the page carries no price history": no `__NEXT_DATA__`, no
+JSON-LD, no JSON blob with history keys, no business API. The only
+history trace anywhere is the DOM text "reduced on" on 1 of 5
+listings; DOM-text extraction is **not** attempted (coverage 1/5,
+and it would yield at most a single date line, not a history).
+**The user decided on the spot: go list-only, now.**
+
+**What changed this round (`src/main.py`, 3169 → 2044 lines):**
+- The detail stage is gone: `_enrich_details_and_push`,
+  `enrich_from_detail`, `parse_detail_html(_with_diagnosis)`,
+  `parse_detail_next_data`, `find_price_history_lists`,
+  `_find_history_key_paths`, `diagnose_detail_page(_structure)`,
+  `_detail_evidence_suffix`, `_failed_detail_diagnosis`,
+  `_format_detail_log(_structure)`, `_browser_liveness`, the
+  response-sniffing helpers, `_is_real_detail_page`, the
+  `DETAIL_TIMEOUT_S` / `DETAIL_STAGE_BUDGET_S` /
+  `DETAIL_HARD_TIMEOUT_GRACE_S` budgets and the `DETAIL_OUTCOME_*`
+  constants — all deleted, not left as dead code. `normalize_price_history`
+  and `original_price_from_history` are deleted too (nothing calls them
+  any more). `_load_real_page` loses the `is_real` override (search pages
+  only now); its `budget_s` cap stays (used by tests, generic).
+- `normalize_property` no longer reads any history keys:
+  `"priceHistory": []` and `"originalPrice": None`, always.
+  `soldPrice` / `description` / `tenure` / `sizeSqft` are whatever the
+  search payload carries (usually None).
+- `run_browser` pushes each collected row right after the search loop
+  (the round-8/9 streaming `pushed <id>` lines stay); the run summary
+  loses the eight `details*` counts. Log lines kept: `Page N: M
+  listings (resultCount=…)`, `pushed <id>`, `Done: N listings pushed
+  (… pages, resultCount=…)`. No detail-stage log line can appear any
+  more — there is no detail code left to emit one.
+- Input schema: `fetchDetails` and `sniffDetailResponses` **deleted**
+  (option (a) — deletion, not deprecation: a switch that does nothing
+  would mislead buyers, and the schema has no `additionalProperties:
+  false`, so old saved inputs carrying them are ignored, not rejected).
+- Output schema: `priceHistory` stays in the output (downstream
+  compatibility) but the description now says it is always an empty
+  list, with the reason and the TEST_REPORT pointer; `originalPrice`
+  is always null.
+- `test-input.json`: `fetchDetails` removed. README: the Output section
+  and the "尚未核实" item 4 now state the list-only verdict; the input
+  table no longer lists the two deleted inputs.
+
+**Tests:** full suite **107 passed, 30 subtests passed**, identical
+locally (`/tmp/rm-venv`) and on AWS (`/tmp/rea-probe-venv` — the AWS
+`/tmp/rm-venv` no longer exists). Baseline before this round was 179
+passed + 33 subtests; the drop is the deleted detail-stage tests,
+plus the 3 new `TestListOnlyRound12` tests. Deleted test
+classes: TestPriceHistory, TestDetailFailureDiagnosisRound5,
+TestDetailDiagnosis, TestDetailParsing, TestDetailBudgetsRound8,
+TestChallengeMarkersRound8, TestIsRealDetailPageRound8,
+TestDetailEvidenceSuffixRound8, TestEnrichDetailsAndPushRound8,
+TestDetailEvidenceRound9, TestDetailPageStructureRound10,
+TestDetailResponseSniffingRound11, TestBrowserLivenessRound6, and the
+single `test_detail_real_check_honoured_via_is_real` in
+TestLoadRealPageBudgetRound8 (it tested the removed `is_real`
+override). New `TestListOnlyRound12`: `normalize_property` returns
+`priceHistory=[]` / `originalPrice=None` even when the raw search
+payload carries `priceHistory` / `priceChanges` entries; the input
+schema has no `fetchDetails` / `sniffDetailResponses`; a fake-browser
+`run_browser` run (London, 2 listings) issues goto calls ONLY to
+search-page URLs (no `/properties/` detail URL) and pushes rows with
+`priceHistory=[]`; the run summary has no `details*` keys.
+
+**Next platform verification (one minimal run, maxItems 5, London,
+residential GB, Timeout 300s, memory 4GB):** dataset 5 rows; run time
+should drop sharply (no detail stage — the 0.0.13 make-up run took
+59s WITH details, most of it the 5 detail loads); `priceHistory`
+empty on all 5 rows (expected, not a failure); no
+`page-structure` / `api-response` / `detail` log lines at all.
 
 ## Round 11 — structure line slimmed to ≤300 chars; detail-page response sniffing added (2026-11-28)
 

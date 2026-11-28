@@ -10,8 +10,11 @@ not a "can scrape Rightmove" crawler:
 
 * give it an area (e.g. London) and filters, it returns the current
   for-sale listings with price, type, rooms, size, tenure and links;
-* with ``fetchDetails`` on, each listing also carries its price-change
-  history and full description from the detail page;
+* list-only (round 12, 2026-11-28): no detail page is ever loaded
+  — the detail page carries no usable data source (see the round-12
+  verdict below), so ``priceHistory`` is always ``[]`` and
+  ``originalPrice`` always ``None`` — that is the verdict, not a
+  scrape failure;
 * with ``onlyNew`` on, it remembers id -> last price in a named
   Key-Value Store and pushes only new listings and price changes to
   webhook / Slack / Telegram — a price drop is the alert, not the
@@ -74,11 +77,20 @@ What is NOT verified yet (platform trial must confirm)
   Actor ALWAYS re-applies price / bedroom / type filtering
   client-side after fetching, so a wrong server parameter can cost
   coverage but cannot corrupt the output.
-* Detail-page ``__NEXT_DATA__`` shape (price history, sold price,
-  tenure, floor area): no real detail page has ever been fetched.
-  ``parse_detail_next_data`` tries several candidate key paths and
-  returns empty/None when absent — detail fields are best-effort and
-  the README says so. The trial must confirm the real keys.
+* Detail-page price history — SETTLED list-only (round 12,
+  2026-11-28): the round-11 re-trial (build 0.0.13, residential GB,
+  5 listings) proved the detail page carries no __NEXT_DATA__, no
+  JSON-LD, no JSON blob with history keys, and no listing API — the
+  response sniffer caught only OneTrust cookie-consent endpoints
+  (cdn.cookielaw.org / geolocation.onetrust.com). The only history
+  trace anywhere is the DOM text "reduced on" on 1 of 5 listings,
+  far too thin to extract, so no DOM-text extraction is attempted.
+  The Actor is list-only: ``priceHistory`` is always ``[]`` and
+  ``originalPrice`` always ``None``; ``soldPrice`` /
+  ``description`` / ``tenure`` / ``sizeSqft`` are whatever the
+  search payload carries (usually nothing). The detail-stage code
+  (parser, diagnosis, sniffing, budgets) was deleted this round;
+  the evidence lives in TEST_REPORT rounds 10–12.
 * The location typeahead endpoint is
   ``https://los.rightmove.co.uk/typeahead?query=<name>&limit=10&exclude=STREET``
   (field-tested by the Browser Use Rightmove skill, 2026-10-23, real
@@ -327,6 +339,23 @@ What is NOT verified yet (platform trial must confirm)
   arrives over API (parse that response next round, named from
   the log, not guessed); none of the above -> the page carries
   no price history and the Actor should go list-only.
+Round 12 (2026-11-28): list-only, decided by the user after the
+round-11 make-up run (build 0.0.13, Run 5oJdyh1u6pbFDz556,
+Succeeded, 59s, 5 rows, residential GB). The search page loaded in
+~7s (the previous round's 90s goto timeout was the UNBLOCKER proxy
+group, not the site). All five detail pages were real (HTTP 200,
+property titles, 400–890 KB) yet carried no __NEXT_DATA__ (the
+``page-structure`` lines were complete this time, no truncation:
+``ld=[]`` on all five, the largest inline scripts all JS code,
+only ``propertyData=true`` of the ten markers, "reduced on" true
+on one listing only) and the response sniffer saw no Rightmove
+business API at all — only OneTrust consent endpoints. Per the
+round-11 fork table that is the "no price history" branch: the
+Actor goes list-only, ``priceHistory`` stays in the output schema
+as an always-empty list for downstream compatibility, and the
+``fetchDetails`` / ``sniffDetailResponses`` inputs are deleted
+(no additionalProperties:false in the schema, so old saved inputs
+carrying them are ignored, not rejected).
 Rentals are a different search (different URL, weekly prices) and are
 deliberately out of scope for v0.1.0.
 """
@@ -394,25 +423,6 @@ SLACK_MAX_CHARS = 40000
 NOTIFICATION_CHUNK_DELAY_S = 1.0
 STATE_STORE_NAME = "rightmove-property-state"
 
-# Detail-page budgets (round 8, 2026-11-28). NEITHER existed before
-# this round: the build 0.0.7 trial's "per-detail 60s / stage 210s"
-# were assumed, not implemented — the real bound per detail was
-# ``page.goto`` 90s + the poll loop (``poll_seconds`` 90s) = ~180s,
-# and the detail loop had no stage budget at all, so two challenged
-# detail pages at ~150s each ate the whole 300s platform timeout.
-# Now each detail load is capped at DETAIL_TIMEOUT_S, enforced
-# inside ``_load_real_page`` by a monotonic deadline (the goto
-# timeout and every poll wait are capped at the remaining budget),
-# with a hard ``asyncio.wait_for`` backstop
-# DETAIL_HARD_TIMEOUT_GRACE_S later in ``_enrich_details_and_push``
-# covering the unbounded ``page.content()`` / ``title()`` reads;
-# and the whole detail stage stops after DETAIL_STAGE_BUDGET_S,
-# pushing the remaining items unenriched instead of the run dying
-# with 0 rows. Search-page loads keep the old behaviour (goto 90s
-# + full poll, no budget) — the search page loaded fine in round 7.
-DETAIL_TIMEOUT_S = 60
-DETAIL_STAGE_BUDGET_S = 210
-DETAIL_HARD_TIMEOUT_GRACE_S = 10
 
 # sortType values as cited in the task brief (6 = newest,
 # 10 = price ascending, 11 = price descending). UNVERIFIED against a
@@ -757,33 +767,6 @@ def _is_real_page(html_text: str, title: str | None) -> bool:
 _DETAIL_PRICE_RE = re.compile(r"£\s?[\d,]{4,}")
 
 
-def _is_real_detail_page(html_text: str, title: str | None) -> bool:
-    """Real-detail-page signal (round 8).
-
-    Primary: ``__NEXT_DATA__`` — a real Rightmove detail page is
-    a Next.js page and always embeds it (same as the search page,
-    probe-verified). Fallback: an asking price (``£...``) plus a
-    property title — covers a detail page served without its data
-    tag (shape change), which the strict check would mislabel a
-    challenge. A challenge / blank / interstitial page shows
-    neither a price nor a property title. This only changes the
-    CLASSIFICATION (loaded vs challenge): a page without
-    ``__NEXT_DATA__`` still yields no priceHistory, because the
-    parser reads ``__NEXT_DATA__`` only — it is diagnosed as
-    ``detail_no_next_data``, not silently dropped.
-    """
-    if "__NEXT_DATA__" in (html_text or ""):
-        return True
-    if not _DETAIL_PRICE_RE.search(html_text or ""):
-        return False
-    low_title = (title or "").lower()
-    return "rightmove" in low_title or "for sale" in low_title
-
-
-# ---------------------------------------------------------------------------
-# Price parsing
-# ---------------------------------------------------------------------------
-
 def parse_gbp_amount(raw) -> int | None:
     """'£550,000' / '550000' / 550000 -> 550000. 'POA' / None -> None.
 
@@ -889,10 +872,13 @@ def normalize_property(raw: dict, search_url: str | None = None) -> dict:
 
     ``title`` is the display address — that is what Rightmove shows
     as the card heading; there is no separate title field on the site.
-    ``originalPrice`` / ``priceHistory`` / ``soldPrice`` /
-    ``description`` / ``tenure`` / ``sizeSqft`` are list-level None /
-    [] unless the search payload already carries them; ``fetchDetails``
-    fills them from the detail page (see ``enrich_from_detail``).
+    List-only (round 12, 2026-11-28): ``priceHistory`` is always
+    ``[]`` and ``originalPrice`` always ``None`` — the detail page
+    carries no price-history data source (round-11 trial evidence,
+    see the module docstring), so there is nothing to fill them
+    from. ``soldPrice`` / ``description`` / ``tenure`` /
+    ``sizeSqft`` are whatever the search payload already carries
+    (usually None — the search payload does not carry them either).
     ``currency`` is always GBP: this Actor covers UK for-sale only.
     """
     prop_id = raw.get("id")
@@ -908,16 +894,12 @@ def normalize_property(raw: dict, search_url: str | None = None) -> dict:
     elif listing_id:
         listing_url = f"{BASE}/properties/{listing_id}"
     images = _image_urls(raw)
-    history = normalize_price_history(
-        raw.get("priceHistory") or raw.get("priceChanges") or []
-    )
-    original = original_price_from_history(history, price)
     return {
         "id": listing_id,
         "title": address,
         "price": price,
         "currency": "GBP",
-        "originalPrice": original,
+        "originalPrice": None,  # round 12: list-only, no history source
         "propertyType": _first_str(
             raw.get("propertyType"), raw.get("propertySubType")
         ),
@@ -932,7 +914,7 @@ def normalize_property(raw: dict, search_url: str | None = None) -> dict:
         "listingUrl": listing_url,
         "imageUrl": images[0] if images else None,
         "images": images,
-        "priceHistory": history,
+        "priceHistory": [],  # round 12: always empty — see module docstring
         "soldPrice": parse_gbp_amount(
             raw.get("soldPrice")
             or _nested_get(raw, "soldPrice", "amount")
@@ -988,65 +970,6 @@ def _size_sqft(raw: dict) -> int | None:
         raw.get("sizeSqft"), raw.get("floorArea"), raw.get("areaSqFt"),
         raw.get("size"),
     )
-
-
-def normalize_price_history(raw) -> list[dict]:
-    """Price-change history -> [{"date", "price", "label"}].
-
-    Accepts a list of dicts (each with some date + some price key) or
-    a dict wrapping such a list under ``history`` / ``changes`` /
-    ``entries``. Entries without a parseable price are dropped;
-    entries without a date keep date None. Unknown keys are ignored —
-    history entries are non-fixed per listing.
-    """
-    entries: list = []
-    if isinstance(raw, list):
-        entries = raw
-    elif isinstance(raw, dict):
-        for key in ("history", "changes", "entries", "priceHistory"):
-            if isinstance(raw.get(key), list):
-                entries = raw[key]
-                break
-    out: list[dict] = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        price = parse_gbp_amount(
-            entry.get("price") or entry.get("amount")
-            or entry.get("newPrice") or entry.get("value")
-            or entry.get("displayPrice")
-        )
-        if price is None:
-            continue
-        date = _first_str(
-            entry.get("date"), entry.get("changedDate"),
-            entry.get("dateChanged"), entry.get("priceChangeDate"),
-            entry.get("effectiveDate"), entry.get("timestamp"),
-        )
-        label = _first_str(
-            entry.get("label"), entry.get("changeType"),
-            entry.get("description"), entry.get("type"),
-        )
-        out.append({"date": date, "price": price, "label": label})
-    return out
-
-
-def original_price_from_history(history: list[dict], current_price: int | None) -> int | None:
-    """First listed price when the price has dropped, else None.
-
-    The earliest history entry is the first asking price; if it is
-    above the current price the listing has been reduced and the
-    earliest price is the originalPrice. Without history (or without
-    a drop) there is nothing to report — None, not the current price.
-    """
-    if not history:
-        return None
-    first = history[0].get("price")
-    if first is None:
-        return None
-    if current_price is not None and first > current_price:
-        return first
-    return None
 
 
 def dedupe_items(items: list[dict]) -> list[dict]:
@@ -1611,964 +1534,6 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
 # Detail page (price history / description / tenure / sold price)
 # ---------------------------------------------------------------------------
 
-def parse_detail_next_data(data) -> dict:
-    """Detail-page fields from parsed __NEXT_DATA__, best-effort.
-
-    The detail-page JSON shape is UNVERIFIED (no real detail page has
-    ever been fetched). Every field tries several candidate paths;
-    anything absent comes back empty/None — never a crash, never a
-    guessed value. Keys tried, in order:
-
-    * description: propertyData.description / .text.description /
-      pageProps.description / .summary
-    * priceHistory: propertyData.priceHistory / .priceChanges /
-      .history (normalised by ``normalize_price_history``)
-    * soldPrice: propertyData.soldPrice(.amount) / .soldPrices[0]
-    * tenure: propertyData.tenure(.tenureType) / .tenureType
-    * sizeSqft: propertyData.size / .floorArea (see ``_size_sqft``)
-
-    Round 4 (2026-11-28): when none of the candidate paths yields
-    a history, ``find_price_history_lists`` is tried as a fallback
-    — a priceHistory-like list nested anywhere else in the detail
-    ``__NEXT_DATA__`` (the candidate paths above were never
-    verified against a real detail page; the London re-trial came
-    back with priceHistory empty on all 10 rows and the logs could
-    not say why). Only lists that normalise to at least one priced
-    entry count, so unrelated arrays cannot false-positive.
-    """
-    out = {
-        "description": None,
-        "priceHistory": [],
-        "soldPrice": None,
-        "tenure": None,
-        "sizeSqft": None,
-    }
-    if not isinstance(data, dict):
-        return out
-    page_props = data.get("props", {}).get("pageProps", {}) if isinstance(data.get("props"), dict) else {}
-    candidates: list[dict] = []
-    for node in (page_props.get("propertyData"), page_props):
-        if isinstance(node, dict):
-            candidates.append(node)
-    # Some detail pages nest under pageProps.property / .data.
-    for key in ("property", "data"):
-        node = page_props.get(key)
-        if isinstance(node, dict):
-            candidates.append(node)
-
-    def first(*getters):
-        for get in getters:
-            try:
-                value = get()
-            except Exception:  # noqa: BLE001 - candidate path tolerance
-                continue
-            if value is not None:
-                return value
-        return None
-
-    for node in candidates:
-        if out["description"] is None:
-            out["description"] = _first_str(
-                node.get("description"),
-                _nested_get(node, "text", "description"),
-                node.get("summary"),
-            )
-        if not out["priceHistory"]:
-            out["priceHistory"] = normalize_price_history(
-                node.get("priceHistory") or node.get("priceChanges")
-                or node.get("history") or []
-            )
-        if out["soldPrice"] is None:
-            sold = node.get("soldPrice")
-            if isinstance(sold, dict):
-                out["soldPrice"] = parse_gbp_amount(
-                    sold.get("amount") or sold.get("price")
-                )
-            elif sold is not None:
-                out["soldPrice"] = parse_gbp_amount(sold)
-            if out["soldPrice"] is None and isinstance(node.get("soldPrices"), list):
-                first_sold = node["soldPrices"][0] if node["soldPrices"] else None
-                if isinstance(first_sold, dict):
-                    out["soldPrice"] = parse_gbp_amount(
-                        first_sold.get("amount") or first_sold.get("price")
-                    )
-        if out["tenure"] is None:
-            out["tenure"] = _first_str(
-                node.get("tenure") if isinstance(node.get("tenure"), str) else None,
-                _nested_get(node, "tenure", "tenureType"),
-                node.get("tenureType"),
-            )
-        if out["sizeSqft"] is None:
-            out["sizeSqft"] = _size_sqft(node)
-    if not out["priceHistory"]:
-        # Recursive fallback (round 4): the history list may live
-        # under a nesting the candidate paths above never guessed.
-        # Takes the longest normalised list found anywhere in the
-        # detail JSON; lists that normalise to nothing are ignored.
-        found = find_price_history_lists(data)
-        if found:
-            out["priceHistory"] = max(found, key=len)
-    return out
-
-
-# Keys that can hold a price-history list. "history" on its own is
-# generic, so the recursive finder below only accepts a list under
-# one of these keys when it normalises to at least one priced entry.
-PRICE_HISTORY_KEYS = ("priceHistory", "priceChanges", "priceChangeHistory", "history")
-
-
-def find_price_history_lists(data) -> list[list[dict]]:
-    """Every priceHistory-like list anywhere in parsed JSON.
-
-    Walks the whole ``__NEXT_DATA__`` tree; a list under a
-    ``PRICE_HISTORY_KEYS`` key counts only when
-    ``normalize_price_history`` turns it into >= 1 priced entry.
-    Returns the normalised lists (longest first). Empty when the
-    page carries no history-shaped data at all — that is itself a
-    diagnosis (see ``diagnose_detail_page``), not an error.
-    """
-    found: list[list[dict]] = []
-
-    def walk(node):
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key in PRICE_HISTORY_KEYS and isinstance(value, list):
-                    normalised = normalize_price_history(value)
-                    if normalised:
-                        found.append(normalised)
-                else:
-                    walk(value)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    walk(data)
-    found.sort(key=len, reverse=True)
-    return found
-
-
-def _find_history_key_paths(data) -> list[str]:
-    """Dotted paths of every PRICE_HISTORY_KEYS key in the JSON.
-
-    Presence-only (any value type): used by the diagnosis to tell
-    "the page has no history keys at all" from "history-shaped data
-    is present but nothing parsed out of it".
-    """
-    paths: list[str] = []
-
-    def walk(node, prefix: str):
-        if isinstance(node, dict):
-            for key, value in node.items():
-                path = f"{prefix}.{key}" if prefix else str(key)
-                if key in PRICE_HISTORY_KEYS:
-                    paths.append(path)
-                walk(value, path)
-        elif isinstance(node, list):
-            for i, item in enumerate(node):
-                walk(item, f"{prefix}[{i}]")
-
-    walk(data, "")
-    return paths
-
-
-# Detail-page outcomes (round 4, 2026-11-28). The London re-trial
-# (build 0.0.4, 10 rows) came back with priceHistory empty on all
-# 10 rows and the logs could not distinguish these three cases —
-# now every detail load is classified so the next trial's logs can:
-#   detail_load_failed ......... page never became a real page
-#                                (challenge / timeout / exception)
-#   detail_no_next_data ........ page loaded but __NEXT_DATA__ is
-#                                missing or unparsable
-#   detail_no_history_on_page .. page + __NEXT_DATA__ loaded, but
-#                                no history key exists anywhere in
-#                                the JSON (the page genuinely has
-#                                no price history to show)
-#   detail_history_parse_missed  history-shaped data IS present
-#                                but nothing normalised out of it
-#                                (wrong entry shape — the parser,
-#                                not the page, is the gap)
-#   detail_history_ok .......... >= 1 history entry parsed
-DETAIL_OUTCOME_OK = "detail_history_ok"
-DETAIL_OUTCOME_NO_HISTORY = "detail_no_history_on_page"
-DETAIL_OUTCOME_PARSE_MISSED = "detail_history_parse_missed"
-DETAIL_OUTCOME_NO_NEXT_DATA = "detail_no_next_data"
-DETAIL_OUTCOME_LOAD_FAILED = "detail_load_failed"
-# Round 8: challenge markers present on a page that DID load
-# (goto succeeded, content read). Split out of
-# detail_load_failed — which now means only goto / exception /
-# timeout deaths — so the next trial's counts say challenge vs
-# no-data vs failed instead of lumping all three as "failed".
-DETAIL_OUTCOME_CHALLENGE = "detail_challenge"
-
-
-def _detail_evidence_suffix(http_status, title, html_text, saw_challenge) -> str:
-    """Evidence for a non-real detail page, for the log line.
-
-    Round 8: the build 0.0.7 trial's log could not say whether a
-    detail page was a challenge, a blank shell or a redirect —
-    the loop discarded the HTTP status and saw_challenge, and
-    the formatter never printed the title or HTML length. This
-    suffix carries all four, so the next trial's line is
-    evidence, not an inference. The title is page-controlled
-    text, so it is whitespace-collapsed and truncated.
-    Round 9: ``next_data_substring`` — whether the literal
-    ``__NEXT_DATA__`` occurs anywhere in the HTML at all. The
-    build 0.0.8 trial's pages passed ``_is_real_detail_page``
-    (price + Rightmove title) yet ``_extract_next_data`` returned
-    None, and the log could not say whether the tag was present
-    but unparseable (tag shape / attribute order — the regex is
-    now order-tolerant, see ``_NEXT_DATA_RE``) or absent entirely
-    (shell / consent / interstitial page). True + next_data=False
-    means the tag is there and the extractor still misses it;
-    False means the page genuinely carries no data tag.
-    """
-    clean_title = " ".join(str(title or "").split())[:80]
-    substring = "__NEXT_DATA__" in (html_text or "")
-    return (
-        f"(HTTP {http_status}, title {clean_title!r}, "
-        f"html_len={len(html_text or '')}, "
-        f"next_data_substring={str(substring).lower()}, "
-        f"saw_challenge={str(bool(saw_challenge)).lower()})"
-    )
-
-
-def diagnose_detail_page(html_text: str) -> dict:
-    """Classify one detail page for the priceHistory diagnosis.
-
-    Returns {"next_data_present", "html_length",
-    "property_node_found", "history_key_hits" (dotted key paths),
-    "history_lists_found", "history_entries_raw",
-    "history_parsed", "outcome"}. Never raises: unparseable input
-    is outcome ``detail_no_next_data``, never a crash.
-    """
-    diagnosis = {
-        "next_data_present": False,
-        "html_length": len(html_text or ""),
-        "property_node_found": False,
-        "history_key_hits": [],
-        "history_lists_found": 0,
-        "history_entries_raw": 0,
-        "history_parsed": 0,
-        "outcome": DETAIL_OUTCOME_NO_NEXT_DATA,
-    }
-    data = _extract_next_data(html_text or "")
-    if data is None:
-        return diagnosis
-    diagnosis["next_data_present"] = True
-    page_props = data.get("props", {}).get("pageProps", {}) if isinstance(data.get("props"), dict) else {}
-    diagnosis["property_node_found"] = any(
-        isinstance(page_props.get(key), dict)
-        for key in ("propertyData", "property", "data")
-    ) or bool(page_props)
-    key_paths = _find_history_key_paths(data)
-    diagnosis["history_key_hits"] = key_paths
-    found = find_price_history_lists(data)
-    diagnosis["history_lists_found"] = len(found)
-    # What the output actually carries: the longest normalised list
-    # (parse_detail_next_data takes max(found, key=len)).
-    diagnosis["history_parsed"] = len(found[0]) if found else 0
-
-    def _count_raw(node):
-        if isinstance(node, dict):
-            total = 0
-            for key, value in node.items():
-                if key in PRICE_HISTORY_KEYS and isinstance(value, list):
-                    total += len(value)
-                else:
-                    total += _count_raw(value)
-            return total
-        if isinstance(node, list):
-            return sum(_count_raw(item) for item in node)
-        return 0
-
-    diagnosis["history_entries_raw"] = _count_raw(data)
-    if diagnosis["history_parsed"] > 0:
-        diagnosis["outcome"] = DETAIL_OUTCOME_OK
-    elif key_paths:
-        diagnosis["outcome"] = DETAIL_OUTCOME_PARSE_MISSED
-    else:
-        diagnosis["outcome"] = DETAIL_OUTCOME_NO_HISTORY
-    return diagnosis
-
-
-# ---------------------------------------------------------------------------
-# Detail-page structure diagnosis (round 10, 2026-11-28)
-# ---------------------------------------------------------------------------
-
-_SCRIPT_TAG_RE = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.S | re.I)
-_SCRIPT_ATTR_RE = re.compile(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
-# Caps: the dict keeps at most 50 script entries (a real page has
-# far fewer); only the 3 largest inline scripts are described.
-# The log line never lists scripts at all (round 11): the round-10
-# line printed the first 30 entries, ran to a few KB, and the
-# platform truncated it mid-line ([line-too-long]) — cutting off
-# exactly the ``contains`` evidence the trial needed. The line
-# now carries only the script COUNT plus the compact summary, and
-# a budget enforcer in ``_format_detail_structure_log`` keeps it
-# within _STRUCTURE_LOG_LINE_MAX chars so the whole line (contains
-# included) survives the platform log.
-_STRUCTURE_SCRIPT_CAP = 50
-_STRUCTURE_LOG_LINE_MAX = 300
-_STRUCTURE_TOP_KEYS_CAP = 25
-_STRUCTURE_LARGEST_COUNT = 3
-# Substring markers reported present/absent in the raw HTML. Only
-# markers already named in this codebase (PRICE_HISTORY_KEYS /
-# soldPrice / propertyData) plus framework-generic ones: __next_f
-# is the Next.js App Router flight-payload marker and
-# application/ld+json is the generic structured-data script type.
-# No Rightmove-specific key is asserted here — the check only
-# reports presence, so the next trial's log can say which carrier,
-# if any, is actually on the page.
-_STRUCTURE_SUBSTRINGS = (
-    "priceHistory", "priceChanges", "priceChangeHistory",
-    "soldPrice", "propertyData",
-    "__next_f", "application/ld+json",
-)
-# Visible date lines, checked case-insensitively: a detail page
-# that renders its listing history as text shows "Added on" /
-# "Reduced on" dates (the site's own UI wording for first-listed /
-# reduced dates) and possibly a "Price history" heading.
-_STRUCTURE_TEXT_MARKERS = ("price history", "reduced on", "added on")
-
-
-def _json_ld_types(body: str) -> list[str]:
-    """@type values out of one application/ld+json block, or [].
-
-    Handles a bare object, a top-level list, and @graph. Never
-    raises: an unparsable block contributes nothing.
-    """
-    try:
-        parsed = json.loads((body or "").strip())
-    except (ValueError, TypeError):
-        return []
-    types: list[str] = []
-
-    def collect(node):
-        if isinstance(node, dict):
-            value = node.get("@type")
-            if isinstance(value, str) and value:
-                types.append(value)
-            elif isinstance(value, list):
-                types.extend(v for v in value if isinstance(v, str) and v)
-            graph = node.get("@graph")
-            if isinstance(graph, list):
-                for item in graph:
-                    collect(item)
-        elif isinstance(node, list):
-            for item in node:
-                collect(item)
-
-    collect(parsed)
-    return types
-
-
-def _describe_inline_script(body: str, length: int) -> dict:
-    """One inline script, described without dumping its content.
-
-    ``json_kind`` is object / array / not-json; an object (or the
-    first item of an array) contributes its top-level keys — the
-    keys are what the next trial needs to name the carrier, not
-    the blob itself. ``starts_with`` is the first 80 chars of
-    collapsed source (e.g. an assignment target) for blobs that
-    are not JSON at all. Never raises.
-    """
-    stripped = (body or "").strip()
-    desc: dict = {
-        "length": length,
-        "json_kind": "not-json",
-        "json_top_keys": [],
-        "starts_with": " ".join(stripped.split())[:80],
-    }
-    if not stripped[:1] in ("{", "["):
-        return desc
-    try:
-        parsed = json.loads(stripped)
-    except (ValueError, TypeError):
-        return desc
-    if isinstance(parsed, dict):
-        desc["json_kind"] = "object"
-        desc["json_top_keys"] = list(parsed.keys())[:_STRUCTURE_TOP_KEYS_CAP]
-    elif isinstance(parsed, list):
-        desc["json_kind"] = "array"
-        desc["json_len"] = len(parsed)
-        if parsed and isinstance(parsed[0], dict):
-            desc["json_top_keys"] = list(
-                parsed[0].keys())[:_STRUCTURE_TOP_KEYS_CAP]
-    return desc
-
-
-def diagnose_detail_page_structure(html_text: str) -> dict:
-    """What IS on a detail page that carries no __NEXT_DATA__.
-
-    Returns {"script_count", "scripts" ([{"id", "type", "src",
-    "length"}] — src shortened to host+path, max 120 chars),
-    "json_ld_types" (deduplicated @type values),
-    "largest_inline_scripts" ([_describe_inline_script] for the 3
-    largest inline scripts), "contains" ({marker: bool} for
-    _STRUCTURE_SUBSTRINGS + _STRUCTURE_TEXT_MARKERS)}. Pure and
-    never raising: an empty / malformed page yields empty lists
-    and all-False markers. Diagnosis only — it never feeds the
-    parser, so it cannot invent a data source: the parser still
-    reads __NEXT_DATA__ and nothing else.
-    """
-    structure: dict = {
-        "script_count": 0,
-        "scripts": [],
-        "json_ld_types": [],
-        "largest_inline_scripts": [],
-        "contains": {},
-    }
-    text = html_text or ""
-    low = text.lower()
-    for marker in _STRUCTURE_SUBSTRINGS:
-        structure["contains"][marker] = marker in text
-    for marker in _STRUCTURE_TEXT_MARKERS:
-        structure["contains"][marker] = marker in low
-    try:
-        tags = list(_SCRIPT_TAG_RE.finditer(text))
-    except Exception:  # noqa: BLE001 - a hostile page must not break diagnosis
-        tags = []
-    structure["script_count"] = len(tags)
-    inline: list[tuple[int, str]] = []
-    for match in tags[:_STRUCTURE_SCRIPT_CAP]:
-        attrs_raw, body = match.group(1) or "", match.group(2) or ""
-        attrs: dict[str, str] = {}
-        for attr in _SCRIPT_ATTR_RE.finditer(attrs_raw):
-            attrs[attr.group(1).lower()] = (
-                attr.group(2) if attr.group(2) is not None else attr.group(3)
-            )
-        src = attrs.get("src") or ""
-        src_short = ""
-        if src:
-            parsed_src = urlparse(src)
-            src_short = (parsed_src.netloc + parsed_src.path)[:120] or src[:120]
-        structure["scripts"].append({
-            "id": attrs.get("id") or "",
-            "type": attrs.get("type") or "",
-            "src": src_short,
-            "length": len(body),
-        })
-        if not src:
-            inline.append((len(body), body))
-        if (attrs.get("type") or "").lower() == "application/ld+json":
-            structure["json_ld_types"].extend(_json_ld_types(body))
-    seen: set[str] = set()
-    deduped: list[str] = []
-    for value in structure["json_ld_types"]:
-        if value not in seen:
-            seen.add(value)
-            deduped.append(value)
-    structure["json_ld_types"] = deduped
-    inline.sort(key=lambda item: item[0], reverse=True)
-    for length, body in inline[:_STRUCTURE_LARGEST_COUNT]:
-        structure["largest_inline_scripts"].append(
-            _describe_inline_script(body, length))
-    return structure
-
-
-def _format_detail_structure_log(item_id, structure: dict) -> str:
-    """One compact page-structure line for the trial log (round 11).
-
-    ``detail <id>: page-structure n=N ld=[…]
-    big=len/kind[:keys],… contains={marker=bool, …}`` — compact on
-    purpose: the round-10 line printed the whole script inventory
-    (a few KB) and the platform truncated it mid-line
-    ([line-too-long]), cutting off exactly the ``contains``
-    evidence the trial needed. The script list is gone entirely
-    (the returned dict, not the line, holds the full inventory
-    for tests); the line keeps only the script COUNT (``n=``),
-    the JSON-LD types, the 3 largest inline scripts (length +
-    kind; top keys only when the blob is JSON), and the FULL
-    contains dict. Kinds are abbreviated in the line only: obj =
-    JSON object, arr = JSON array, js = not JSON at all (the dict
-    keeps the full ``object`` / ``array`` / ``not-json`` words).
-    A budget enforcer trims the lowest-priority evidence first —
-    largest keys (last entry first), then extra JSON-LD types,
-    then the smallest largest-scripts — so the line stays within
-    ``_STRUCTURE_LOG_LINE_MAX`` chars. The contains dict is
-    never trimmed: it is the evidence the round-10 trial lost.
-    """
-    largest = structure["largest_inline_scripts"]
-
-    def render(key_counts, ld_cap, largest_n):
-        ld_types = structure["json_ld_types"]
-        if ld_cap is not None:
-            shown = ld_types[:ld_cap]
-            extra = len(ld_types) - len(shown)
-            ld_repr = repr(shown)
-            if extra:
-                ld_repr = ld_repr[:-1] + f", +{extra}]"
-        else:
-            ld_repr = repr(ld_types)
-        bits: list[str] = []
-        for idx, desc in enumerate(largest[:largest_n]):
-            kind = {"object": "obj", "array": "arr"}.get(
-                desc["json_kind"], "js")
-            bit = f"{desc['length']}/{kind}"
-            keys = (desc.get("json_top_keys") or [])[:key_counts[idx]]
-            if keys and desc["json_kind"] in ("object", "array"):
-                bit += ":" + ",".join(keys)
-            bits.append(bit)
-        contains = ",".join(
-            f"{key}={str(value).lower()}"
-            for key, value in structure["contains"].items()
-        )
-        return (
-            f"detail {item_id}: page-structure "
-            f"n={structure['script_count']} "
-            f"ld={ld_repr} "
-            f"big={','.join(bits)} "
-            f"contains={{{contains}}}"
-        )
-
-    key_counts = [
-        min(5, len(desc.get("json_top_keys") or []))
-        for desc in largest
-    ]
-    largest_n = len(largest)
-    ld_cap: int | None = None
-    line = render(key_counts, ld_cap, largest_n)
-    # 1. Largest keys, last entry first (the first entry's keys
-    # are the most likely carrier — they go last).
-    while len(line) > _STRUCTURE_LOG_LINE_MAX and any(key_counts):
-        for idx in range(len(key_counts) - 1, -1, -1):
-            if key_counts[idx]:
-                key_counts[idx] = 0
-                break
-        line = render(key_counts, ld_cap, largest_n)
-    # 2. JSON-LD types beyond the first (rarely more than one).
-    while (len(line) > _STRUCTURE_LOG_LINE_MAX
-           and len(structure["json_ld_types"]) > 1
-           and ld_cap != 1):
-        ld_cap = 1
-        line = render(key_counts, ld_cap, largest_n)
-    # 3. Smallest largest-scripts, last first (keep at least one).
-    while len(line) > _STRUCTURE_LOG_LINE_MAX and largest_n > 1:
-        largest_n -= 1
-        line = render(key_counts, ld_cap, largest_n)
-    return line
-
-
-# Round 11 — detail-page response sniffing (diagnosis only).
-# The page is a React app shell with no data JSON in the HTML, so
-# the data may arrive over a later network request. The listener
-# records NOTHING but the response URL and content-type (sync
-# reads, in the handler itself); bodies are read later, async,
-# and only their top-level JSON keys are ever logged — no body,
-# price, or personal data is stored or pushed. Per detail at most
-# _DETAIL_SNIFF_MAX_PER_DETAIL JSON responses are logged, bodies
-# over _DETAIL_SNIFF_MAX_BODY_BYTES are not parsed, and the whole
-# listener is capped at _DETAIL_SNIFF_MAX_TOTAL responses per
-# run. The parser still reads __NEXT_DATA__ only: a sniffed
-# response never feeds parsing, so this cannot invent a carrier.
-_DETAIL_SNIFF_MAX_PER_DETAIL = 10
-_DETAIL_SNIFF_MAX_TOTAL = 500
-_DETAIL_SNIFF_MAX_BODY_BYTES = 1_000_000
-_DETAIL_SNIFF_MAX_KEYS = 10
-_DETAIL_SNIFF_MAX_URL_LEN = 120
-
-
-def _sniffed_response_url(url: str) -> str:
-    """Host+path of a sniffed response URL, capped, query stripped."""
-    parsed = urlparse(url or "")
-    return (parsed.netloc + parsed.path)[:_DETAIL_SNIFF_MAX_URL_LEN]
-
-
-def _summarize_json_body(body: bytes) -> dict | None:
-    """Top-level shape of a response body: {"kind", "keys", "len"}.
-
-    kind is "object" (keys = first _DETAIL_SNIFF_MAX_KEYS top
-    keys) or "array" (keys = first item's top keys when the first
-    item is an object, len = item count). None when the body is
-    not JSON at all. Never raises.
-    """
-    try:
-        parsed = json.loads((body or b"").decode("utf-8", "replace"))
-    except (ValueError, TypeError):
-        return None
-    if isinstance(parsed, dict):
-        return {"kind": "object",
-                "keys": list(parsed.keys())[:_DETAIL_SNIFF_MAX_KEYS],
-                "len": None}
-    if isinstance(parsed, list):
-        keys: list[str] = []
-        if parsed and isinstance(parsed[0], dict):
-            keys = list(parsed[0].keys())[:_DETAIL_SNIFF_MAX_KEYS]
-        return {"kind": "array", "keys": keys, "len": len(parsed)}
-    return None
-
-
-def _format_sniffed_response_log(item_id, url: str, summary) -> str:
-    """One compact line per sniffed JSON response.
-
-    ``detail <id>: api-response <host+path> keys=[…]`` for an
-    object, ``… array n=N keys=[…]`` for an array, ``… not-json``
-    when a JSON content-type carried an unparsable body,
-    ``… body>1MB`` when the body was too large to parse, and
-    ``… unreadable`` when the body could not be read at all.
-    """
-    short_url = _sniffed_response_url(url)
-    if summary is None:
-        return f"detail {item_id}: api-response {short_url} not-json"
-    if summary["kind"] == "array":
-        line = (f"detail {item_id}: api-response {short_url} "
-                f"array n={summary['len']}")
-    else:
-        line = f"detail {item_id}: api-response {short_url}"
-    if summary["keys"]:
-        line += f" keys={summary['keys']}"
-    return line
-
-
-async def _log_sniffed_responses(item_id, responses, log) -> None:
-    """Log one compact line per JSON response seen during one
-    detail load (``responses`` are the Playwright response
-    objects the listener recorded since the load started, in
-    arrival order). Logs ``detail <id>: api-response none`` when
-    the load made no JSON request at all — that absence is itself
-    evidence (no API traffic behind the detail page). Never
-    raises: a logging failure must not break the detail load.
-    """
-    try:
-        if not responses:
-            log(f"detail {item_id}: api-response none")
-            return
-        for response in list(responses)[:_DETAIL_SNIFF_MAX_PER_DETAIL]:
-            try:
-                url = response.url
-            except Exception:  # noqa: BLE001 - no URL, nothing to log
-                continue
-            try:
-                body = await response.body()
-            except Exception:  # noqa: BLE001 - body unreadable
-                log(f"detail {item_id}: api-response "
-                    f"{_sniffed_response_url(url)} unreadable")
-                continue
-            if len(body or b"") > _DETAIL_SNIFF_MAX_BODY_BYTES:
-                log(f"detail {item_id}: api-response "
-                    f"{_sniffed_response_url(url)} body>1MB")
-                continue
-            log(_format_sniffed_response_log(
-                item_id, url, _summarize_json_body(body)))
-    except Exception:  # noqa: BLE001 - sniff logging never breaks a load
-        pass
-
-
-def _failed_detail_diagnosis(html_length: int = 0) -> dict:
-    """Diagnosis shape for a detail page that never loaded.
-
-    Same keys as ``diagnose_detail_page`` returns, all empty/False,
-    outcome ``detail_load_failed`` — so a failed load logs the same
-    ``(next_data=..., history_keys=[...], ...)`` fields as a loaded
-    page and the two cases compare line-for-line in the trial log.
-    Round 5: the build 0.0.5 London re-trial (2026-11-28) had 10/10
-    detail loads fail at ``page.goto`` (TargetClosedError) and the
-    log lines carried no diagnostic fields at all, because the
-    failure branches never called ``diagnose_detail_page`` — only
-    the outcome plus the goto error. ``html_length`` is 0 here: no
-    page content was ever obtained (the goto raised before any
-    content existed), so a stale length from an earlier item must
-    never leak in.
-    """
-    return {
-        "next_data_present": False,
-        "html_length": html_length,
-        "property_node_found": False,
-        "history_key_hits": [],
-        "history_lists_found": 0,
-        "history_entries_raw": 0,
-        "history_parsed": 0,
-        "outcome": DETAIL_OUTCOME_LOAD_FAILED,
-    }
-
-
-def _format_detail_log(item_id, outcome: str, diagnosis: dict) -> str:
-    """One detail line, identical shape for every outcome.
-
-    Loaded and failed loads log the same
-    ``(next_data=..., history_keys=[...], history_lists=...,
-    raw_entries=..., parsed=...)`` fields — the trial log can tell
-    "failed to load" from "loaded but no history on page" at a
-    glance, instead of comparing a full diagnostic line against a
-    bare outcome line.
-    """
-    return (
-        f"detail {item_id}: {outcome} "
-        f"(next_data={diagnosis['next_data_present']}, "
-        f"history_keys={diagnosis['history_key_hits']}, "
-        f"history_lists={diagnosis['history_lists_found']}, "
-        f"raw_entries={diagnosis['history_entries_raw']}, "
-        f"parsed={diagnosis['history_parsed']})"
-    )
-
-
-def _browser_liveness(browser, page) -> str:
-    """One-line liveness snapshot for a failed detail load.
-
-    ``browser_alive=<bool|unknown>, page_closed=<bool|unknown>``.
-    Never raises: any probe that errors reports "unknown" for that
-    probe, so a dead browser can never turn a diagnosis line into a
-    second failure. Round 6: the build 0.0.6 re-trial had 10/10
-    detail loads die with TargetClosedError and the log could not
-    say whether the browser itself was dead or only the page —
-    this answers that on the next trial, without changing load
-    behaviour (no rebuild, no retry, no concurrency change).
-    ``browser.is_connected()`` / ``page.is_closed()`` are sync
-    Playwright probes; they only read state, they never navigate.
-    """
-    try:
-        alive = browser.is_connected()
-    except Exception:  # noqa: BLE001 - a dead browser must not raise here
-        alive = None
-    try:
-        closed = page.is_closed()
-    except Exception:  # noqa: BLE001 - a dead page must not raise here
-        closed = None
-
-    def _fmt(value):
-        return "unknown" if value is None else str(value).lower()
-
-    return f"browser_alive={_fmt(alive)}, page_closed={_fmt(closed)}"
-
-
-def parse_detail_html_with_diagnosis(html_text: str) -> tuple[dict, dict]:
-    """(detail fields, diagnosis) for one detail page's HTML."""
-    detail = parse_detail_html(html_text)
-    return detail, diagnose_detail_page(html_text)
-
-
-def parse_detail_html(html_text: str) -> dict:
-    """Detail-page fields from raw HTML (empty result when the tag
-    is missing or does not parse)."""
-    data = _extract_next_data(html_text)
-    if data is None:
-        return {
-            "description": None, "priceHistory": [], "soldPrice": None,
-            "tenure": None, "sizeSqft": None,
-        }
-    return parse_detail_next_data(data)
-
-
-def enrich_from_detail(item: dict, detail: dict) -> dict:
-    """Merge detail-page fields into a listing record (in place).
-
-    Detail values fill only what the list payload left empty — never
-    overwrite list data with a differently formatted value — except
-    ``priceHistory`` / ``originalPrice`` / ``soldPrice``, which only
-    the detail page can provide. ``description`` from the detail page
-    replaces a list-level summary (the detail text is the full one).
-    """
-    if detail.get("description"):
-        item["description"] = detail["description"]
-    if detail.get("priceHistory"):
-        item["priceHistory"] = detail["priceHistory"]
-        original = original_price_from_history(
-            detail["priceHistory"], item.get("price")
-        )
-        if original is not None:
-            item["originalPrice"] = original
-    if detail.get("soldPrice") is not None and item.get("soldPrice") is None:
-        item["soldPrice"] = detail["soldPrice"]
-    if detail.get("tenure") and not item.get("tenure"):
-        item["tenure"] = detail["tenure"]
-    if detail.get("sizeSqft") is not None and not item.get("sizeSqft"):
-        item["sizeSqft"] = detail["sizeSqft"]
-    return item
-
-
-async def _enrich_details_and_push(
-    items: list[dict],
-    *,
-    load_detail,
-    push,
-    log,
-    detail_timeout_s: float = DETAIL_TIMEOUT_S,
-    stage_budget_s: float = DETAIL_STAGE_BUDGET_S,
-    hard_timeout_grace_s: float = DETAIL_HARD_TIMEOUT_GRACE_S,
-    delay_s: float = 0.0,
-    liveness=None,
-    now=time.monotonic,
-) -> dict:
-    """Detail enrichment with streaming push (round 8).
-
-    ``load_detail(item)`` returns the ``_load_real_page`` tuple
-    (html, title, http_status, saw_challenge) for one listing.
-    Each item is pushed IMMEDIATELY after its detail attempt —
-    before this round the push ran only after the whole detail
-    stage, so a platform timeout mid-stage (build 0.0.7: two
-    challenged details ate 300s) lost every collected row and the
-    dataset was 0 rows. Now a kill mid-stage keeps every row
-    pushed so far; rows whose detail never ran are pushed
-    unenriched (list data only — the same as a failed detail).
-    The list fetch itself is untouched; only the push timing
-    moved.
-
-    Budgets: each detail load is capped at ``detail_timeout_s``
-    inside ``load_detail`` (monotonic deadline in
-    ``_load_real_page``) with a hard ``asyncio.wait_for`` backstop
-    ``hard_timeout_grace_s`` later, covering the unbounded
-    ``page.content()`` / ``title()`` reads; the whole stage stops
-    after ``stage_budget_s`` and the remaining items are pushed
-    unenriched. A per-detail ``TimeoutError`` counts as failed,
-    never kills the run; an ``asyncio.CancelledError`` (platform
-    kill) is NOT caught — it propagates, and the already-pushed
-    rows survive it. ``liveness`` (optional callable returning
-    the ``_browser_liveness`` string) is appended to exception
-    lines. Returns the detail counts dict.
-    """
-    counts = {
-        "attempted": 0,
-        "loaded": 0,
-        "with_history": 0,
-        "no_history": 0,
-        "parse_missed": 0,
-        "no_next_data": 0,
-        "challenged": 0,
-        "failed": 0,
-    }
-    stage_deadline = now() + stage_budget_s
-    hard_timeout = detail_timeout_s + hard_timeout_grace_s
-    remaining = list(items)
-    while remaining:
-        if now() >= stage_deadline:
-            log(
-                f"detail stage budget exhausted after "
-                f"{stage_budget_s:g}s: pushing the remaining "
-                f"{len(remaining)} listing(s) without details"
-            )
-            break
-        item = remaining.pop(0)
-        if not item.get("listingUrl"):
-            await push(item)
-            log(f"pushed {item['id']}")
-            continue
-        counts["attempted"] += 1
-        try:
-            html_text, title, http_status, saw_challenge = await asyncio.wait_for(
-                load_detail(item), timeout=hard_timeout
-            )
-        except TimeoutError:
-            counts["failed"] += 1
-            log(_format_detail_log(
-                item["id"], DETAIL_OUTCOME_LOAD_FAILED,
-                _failed_detail_diagnosis())
-                + f" (detail timed out after {detail_timeout_s:g}s "
-                f"(hard backstop {hard_timeout:g}s)"
-                + (f"; {liveness()}" if liveness else "") + ") "
-                + _detail_evidence_suffix(None, None, "", False))
-            await push(item)
-            log(f"pushed {item['id']}")
-            if delay_s:
-                await asyncio.sleep(delay_s)
-            continue
-        except Exception as exc:  # noqa: BLE001 - one bad detail must not kill the run
-            counts["failed"] += 1
-            log(_format_detail_log(
-                item["id"], DETAIL_OUTCOME_LOAD_FAILED,
-                _failed_detail_diagnosis())
-                + f" ({exc}"
-                + (f"; {liveness()}" if liveness else "") + ") "
-                + _detail_evidence_suffix(None, None, "", False))
-            await push(item)
-            log(f"pushed {item['id']}")
-            if delay_s:
-                await asyncio.sleep(delay_s)
-            continue
-        if _is_real_detail_page(html_text, title) and not _challenge_present(html_text, title):
-            counts["loaded"] += 1
-            detail, diagnosis = parse_detail_html_with_diagnosis(html_text)
-            enrich_from_detail(item, detail)
-            outcome = diagnosis["outcome"]
-            if outcome == DETAIL_OUTCOME_OK:
-                counts["with_history"] += 1
-            elif outcome == DETAIL_OUTCOME_NO_HISTORY:
-                counts["no_history"] += 1
-            elif outcome == DETAIL_OUTCOME_PARSE_MISSED:
-                counts["parse_missed"] += 1
-            else:  # detail_no_next_data
-                counts["no_next_data"] += 1
-            # Round 9: the loaded branch MUST carry the evidence
-            # suffix too. Round 8 wired it only into the challenge
-            # and else branches, but the build 0.0.8 trial's 10/10
-            # details went through THIS branch (page passed
-            # _is_real_detail_page via price + title, yet
-            # _extract_next_data returned None -> outcome
-            # detail_no_next_data, counts["loaded"] += 1) — so the
-            # trial log showed only the bare
-            # "(next_data=False, history_keys=[], ...)" line and no
-            # HTTP status / title / html_len / saw_challenge
-            # anywhere. Every detail line now carries the suffix.
-            log(_format_detail_log(item["id"], outcome, diagnosis)
-                + " " + _detail_evidence_suffix(
-                    http_status, title, html_text, saw_challenge))
-            if outcome == DETAIL_OUTCOME_NO_NEXT_DATA:
-                # Round 10: the build 0.0.9 trial proved the page is
-                # real (HTTP 200, property title, 400–890 KB) yet
-                # carries no __NEXT_DATA__ at all — so log what IS
-                # on the page (script inventory, JSON-LD types,
-                # largest inline blobs' top keys, known-marker
-                # presence). Diagnosis only: the parser still reads
-                # __NEXT_DATA__ and nothing else.
-                log(_format_detail_structure_log(
-                    item["id"], diagnose_detail_page_structure(html_text)))
-        elif _challenge_present(html_text, title):
-            counts["challenged"] += 1
-            diagnosis = diagnose_detail_page(html_text)
-            diagnosis["outcome"] = DETAIL_OUTCOME_CHALLENGE
-            log(_format_detail_log(
-                item["id"], DETAIL_OUTCOME_CHALLENGE, diagnosis)
-                + " (challenge page, keeping list data) "
-                + _detail_evidence_suffix(
-                    http_status, title, html_text, saw_challenge))
-        else:
-            counts["no_next_data"] += 1
-            diagnosis = diagnose_detail_page(html_text)
-            diagnosis["outcome"] = DETAIL_OUTCOME_NO_NEXT_DATA
-            log(_format_detail_log(
-                item["id"], DETAIL_OUTCOME_NO_NEXT_DATA, diagnosis)
-                + " (page loaded but no __NEXT_DATA__, "
-                "keeping list data) "
-                + _detail_evidence_suffix(
-                    http_status, title, html_text, saw_challenge))
-            # Round 10: same structure line as the loaded branch —
-            # this page also carries no data tag, so what IS on it
-            # is the evidence the next trial needs.
-            log(_format_detail_structure_log(
-                item["id"], diagnose_detail_page_structure(html_text)))
-        await push(item)
-        # Round 9: one "pushed <id>" line per pushed row, so the
-        # next trial's log proves streaming push directly — the
-        # build 0.0.8 trial's log had only the final "Done: 10
-        # listings pushed" line and no per-row push evidence, so
-        # "were rows pushed as they were processed" was
-        # unverifiable from the log. A platform kill mid-stage
-        # leaves every "pushed" line so far in the log.
-        log(f"pushed {item['id']}")
-        if delay_s:
-            await asyncio.sleep(delay_s)
-    # Stage budget exhausted (or loop finished): push whatever was
-    # never attempted, unenriched — a timeout must never lose rows.
-    for item in remaining:
-        await push(item)
-        log(f"pushed {item['id']} (unenriched: stage budget exhausted)")
-    # One summary line so the trial log answers, at a glance, why
-    # priceHistory is empty (round 4): if no_history dominates,
-    # the pages genuinely carry no history; if parse_missed
-    # dominates, the parser is the gap; if failed/no_next_data /
-    # challenged dominates, the loads are the gap — not the parser.
-    log(
-        "details: "
-        f"{counts['attempted']} attempted, "
-        f"{counts['loaded']} loaded, "
-        f"{counts['with_history']} with priceHistory>0, "
-        f"{counts['no_history']} loaded but no history on page, "
-        f"{counts['parse_missed']} history present but unparsed, "
-        f"{counts['no_next_data']} loaded but no __NEXT_DATA__, "
-        f"{counts['challenged']} challenged, "
-        f"{counts['failed']} failed to load"
-    )
-    return counts
-
 
 # ---------------------------------------------------------------------------
 # Incremental state (onlyNew) — DBA pattern, id -> last price
@@ -2806,25 +1771,20 @@ def post_telegram(
 # Browser run
 # ---------------------------------------------------------------------------
 
-async def _load_real_page(page, url: str, poll_seconds: int, *, budget_s: float | None = None, is_real=None) -> tuple[str, str | None, int | None, bool]:
+async def _load_real_page(page, url: str, poll_seconds: int, *, budget_s: float | None = None) -> tuple[str, str | None, int | None, bool]:
     """Load a URL and poll until it is a real page (or the poll runs
     out). Returns (html, title, http_status, saw_challenge). Never
     raises for a bad page — the caller judges the result.
 
-    Round 8: ``budget_s`` caps the WHOLE load (goto + poll +
-    final reads) by a monotonic deadline. Before this round the
-    real bound was goto 90s + the poll loop (``poll_seconds`` 90s)
-    = ~180s per call, with no per-detail or stage budget anywhere
-    — two challenged detail pages at ~150s each ate the 300s
-    platform timeout (build 0.0.7). With a budget the goto timeout
-    is min(90s, remaining), each poll wait is min(5s, remaining),
+    ``budget_s`` (round 8) caps the WHOLE load (goto + poll +
+    final reads) by a monotonic deadline: the goto timeout is
+    min(90s, remaining), each poll wait is min(5s, remaining),
     and the final content/title reads are skipped once the
     deadline passes (the last polled values are returned).
-    Without a budget the behaviour is unchanged (search pages).
-    ``is_real`` overrides the real-page test (detail pages pass
-    ``_is_real_detail_page``); the default is ``_is_real_page``.
+    Without a budget the behaviour is unchanged (search pages
+    never pass one). The real-page test is ``_is_real_page``.
     """
-    check = is_real or _is_real_page
+    check = _is_real_page
     deadline = time.monotonic() + budget_s if budget_s is not None else None
 
     def _remaining_ms() -> int:
@@ -2865,7 +1825,6 @@ async def run_browser(actor_input: dict, push, log) -> dict:
     location_identifier_in = actor_input.get("locationIdentifier") or None
     max_items = int(actor_input.get("maxItems") or 50)
     max_pages = int(actor_input.get("maxPagesPerSearch") or 0)
-    fetch_details = bool(actor_input.get("fetchDetails"))
     poll_seconds = int(actor_input.get("pollSeconds") or POLL_SECONDS_DEFAULT)
     delay_s = (int(actor_input.get("requestDelayMs") or 300)) / 1000.0
 
@@ -2948,93 +1907,16 @@ async def run_browser(actor_input: dict, push, log) -> dict:
 
             collected = collected[:max_items] if max_items else collected
 
-            detail_counts = {
-                "attempted": 0,
-                "loaded": 0,
-                "with_history": 0,
-                "no_history": 0,
-                "parse_missed": 0,
-                "no_next_data": 0,
-                "challenged": 0,
-                "failed": 0,
-            }
-            if fetch_details:
-                # Round 8: each detail load is capped at
-                # DETAIL_TIMEOUT_S inside _load_real_page (monotonic
-                # deadline) with a hard asyncio.wait_for backstop in
-                # _enrich_details_and_push; the whole stage stops
-                # after DETAIL_STAGE_BUDGET_S. Rows are pushed as
-                # they are processed (streaming) — the old code
-                # pushed only after the whole stage, so a platform
-                # timeout mid-stage lost every collected row.
-                # Round 11: detail-page response sniffing (diagnosis
-                # only, default on — input ``sniffDetailResponses``).
-                # Verified by grep: this codebase has NO response
-                # listener anywhere (99acres has ``_on_response``;
-                # Rightmove never did), so the React-shell question
-                # — does the data arrive over a later API request? —
-                # has never been observed. The listener is attached
-                # to the same page the detail loads use, gated by
-                # ``sniff_on`` so only the detail stage is recorded
-                # (search-page traffic is not sniffed), and it
-                # records only JSON content-type responses: URL +
-                # content-type in the sync handler, top-level keys
-                # logged after each load by
-                # ``_log_sniffed_responses``. No body, price, or
-                # personal data is stored; nothing sniffed feeds
-                # the parser. The flag (not page.off) gates it:
-                # detaching is avoided so a missing/renamed off
-                # API can never break the run, and the page is
-                # closed at the end of this function anyway.
-                sniff = bool(actor_input.get(
-                    "sniffDetailResponses", True))
-                sniffed: list = []
-                sniff_on = False
-
-                def _on_detail_response(response):
-                    if not sniff_on:
-                        return
-                    try:
-                        ctype = ((response.headers or {}).get(
-                            "content-type", "") or "")
-                    except Exception:  # noqa: BLE001 - no headers
-                        return
-                    if "json" not in ctype.lower():
-                        return
-                    if len(sniffed) >= _DETAIL_SNIFF_MAX_TOTAL:
-                        return
-                    sniffed.append(response)
-
-                if sniff:
-                    page.on("response", _on_detail_response)
-                try:
-                    sniff_on = True
-
-                    async def _load_detail(item):
-                        mark = len(sniffed)
-                        result = await _load_real_page(
-                            page, item["listingUrl"], poll_seconds,
-                            budget_s=DETAIL_TIMEOUT_S,
-                            is_real=_is_real_detail_page,
-                        )
-                        if sniff:
-                            await _log_sniffed_responses(
-                                item["id"], sniffed[mark:], log)
-                        return result
-
-                    detail_counts = await _enrich_details_and_push(
-                        collected,
-                        load_detail=_load_detail,
-                        push=push,
-                        log=log,
-                        delay_s=delay_s,
-                        liveness=lambda: _browser_liveness(browser, page),
-                    )
-                finally:
-                    sniff_on = False
-            else:
-                for item in collected:
-                    await push(item)
+            # Round 12 (2026-11-28): list-only. No detail page is
+            # ever loaded — the round-11 trial proved the detail
+            # page carries no __NEXT_DATA__, no JSON-LD, no JSON
+            # blob and no listing API (sniffed responses were
+            # OneTrust consent endpoints only), so priceHistory
+            # cannot be filled from it. Rows are pushed as
+            # collected, with priceHistory=[].
+            for item in collected:
+                await push(item)
+                log(f"pushed {item['id']}")
         finally:
             await page.close()
             if context is not None:
@@ -3045,14 +1927,6 @@ async def run_browser(actor_input: dict, push, log) -> dict:
         "pagesLoaded": pages_loaded,
         "resultCount": result_count,
         "locationIdentifier": location_id,
-        "detailsAttempted": detail_counts["attempted"],
-        "detailsLoaded": detail_counts["loaded"],
-        "detailsWithHistory": detail_counts["with_history"],
-        "detailsNoHistory": detail_counts["no_history"],
-        "detailsParseMissed": detail_counts["parse_missed"],
-        "detailsNoNextData": detail_counts["no_next_data"],
-        "detailsChallenged": detail_counts["challenged"],
-        "detailsFailed": detail_counts["failed"],
     }
 
 

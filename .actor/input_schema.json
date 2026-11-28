@@ -7,13 +7,6 @@
       "title": "Min bedrooms",
       "type": "integer"
     },
-    "fetchDetails": {
-      "default": true,
-      "description": "When true, visits each listing's detail page for the full description, price-change history, sold price (Land Registry, when shown), tenure and floor area. Slower and more requests — turn off for fast list-only scraping. With this off, description / priceHistory / soldPrice / tenure / sizeSqft are empty (null / []) — that is by design, not a scrape failure. Note: the detail-page data shape is not yet verified against a real page; fields that the page does not carry stay empty.",
-      "prefill": true,
-      "title": "Fetch full listing details (price history, description)",
-      "type": "boolean"
-    },
     "location": {
       "description": "Area to watch, e.g. 'London', 'Manchester', 'Edinburgh'. London, Bristol, Camden Town, Manchester, Manchester City Centre, Birmingham, Edinburgh, Glasgow, Glasgow City Centre, Leeds, Leeds City Centre, Liverpool and Liverpool City Centre, York resolve from a built-in map with no network call (London -> REGION^87490); other areas resolve via the site's typeahead, which the residential proxy currently blocks (HTTP 403) — for an unmapped area, pass a locationIdentifier directly or re-run with apifyProxyGroups UNBLOCKER. You can also paste a locationIdentifier directly here (e.g. 'REGION^87490' — find it in a Rightmove search URL in your browser). Ignored when Location identifier below is set. Optional when Location identifier is set — give one of the two.",
       "editor": "textfield",
@@ -133,13 +126,6 @@
       "isSecret": true,
       "title": "Slack webhook URL",
       "type": "string"
-    },
-    "sniffDetailResponses": {
-      "default": true,
-      "description": "When true (default), the detail stage listens for JSON responses the detail page makes after load and logs one compact line per response (URL host+path + top-level JSON keys only). Diagnosis only: it records whether the detail data arrives over a later API request — no response body, price, or personal data is stored, and nothing sniffed feeds the parser. Turn off to save a little time per detail.",
-      "prefill": true,
-      "title": "Sniff detail-page API responses (diagnosis)",
-      "type": "boolean"
     },
     "sortBy": {
       "default": "",

@@ -7,41 +7,22 @@ import asyncio
 import json
 import os
 import sys
+import types
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from src.main import (  # noqa: E402
-    DETAIL_OUTCOME_CHALLENGE,
-    DETAIL_OUTCOME_LOAD_FAILED,
-    DETAIL_OUTCOME_NO_HISTORY,
-    DETAIL_OUTCOME_NO_NEXT_DATA,
-    DETAIL_OUTCOME_OK,
-    DETAIL_OUTCOME_PARSE_MISSED,
-    DETAIL_STAGE_BUDGET_S,
-    DETAIL_TIMEOUT_S,
-    DETAIL_HARD_TIMEOUT_GRACE_S,
     KNOWN_LOCATION_IDENTIFIERS,
     TYPEAHEAD_API_TIMEOUT_MS,
     _camoufox_launch_kwargs,
-    _browser_liveness,
     _challenge_present,
-    _detail_evidence_suffix,
-    _enrich_details_and_push,
     _extract_next_data,
-    _failed_detail_diagnosis,
-    _format_detail_log,
-    _format_detail_structure_log,
-    _format_sniffed_response_log,
-    _is_real_detail_page,
     _is_real_page,
     _is_unblocker_proxy,
     _load_real_page,
-    _log_sniffed_responses,
     _normalize_typeahead_query,
     _parse_typeahead_body,
-    _sniffed_response_url,
-    _summarize_json_body,
     _TypeaheadFailure,
     apply_proxy_defaults,
     build_search_url,
@@ -49,26 +30,18 @@ from src.main import (  # noqa: E402
     build_telegram_messages,
     compute_new_or_changed,
     dedupe_items,
-    diagnose_detail_page,
-    diagnose_detail_page_structure,
-    enrich_from_detail,
     extract_search_listings,
-    find_price_history_lists,
     find_result_count,
     is_location_identifier,
     lookup_known_location_identifier,
-    normalize_price_history,
     normalize_property,
-    original_price_from_history,
-    parse_detail_html,
-    parse_detail_html_with_diagnosis,
-    parse_detail_next_data,
     parse_gbp_amount,
     parse_typeahead_payload,
     passes_filters,
     pick_typeahead_suggestion,
     price_of_listing,
     resolve_location_identifier,
+    run_browser,
 )
 
 RM_BLOCKED = (
@@ -356,42 +329,6 @@ class TestNormalizeProperty(unittest.TestCase):
                          "https://www.rightmove.co.uk/properties/999")
 
 
-class TestPriceHistory(unittest.TestCase):
-    def test_normalize_entries(self):
-        history = normalize_price_history([
-            {"date": "2026-10-01", "price": "£600,000"},
-            {"date": "2026-11-01", "price": 550000, "label": "Reduced"},
-        ])
-        self.assertEqual(history, [
-            {"date": "2026-10-01", "price": 600000, "label": None},
-            {"date": "2026-11-01", "price": 550000, "label": "Reduced"},
-        ])
-
-    def test_entries_without_price_dropped(self):
-        history = normalize_price_history([
-            {"date": "2026-10-01", "price": "POA"},
-            {"date": "2026-11-01", "price": 550000},
-        ])
-        self.assertEqual(len(history), 1)
-
-    def test_wrapped_dict(self):
-        history = normalize_price_history(
-            {"history": [{"date": "2026-01-01", "price": 700000}]})
-        self.assertEqual(len(history), 1)
-
-    def test_original_price_on_drop(self):
-        history = normalize_price_history([
-            {"date": "2026-10-01", "price": 600000},
-            {"date": "2026-11-01", "price": 550000},
-        ])
-        self.assertEqual(original_price_from_history(history, 550000), 600000)
-
-    def test_original_price_none_without_drop(self):
-        history = normalize_price_history([
-            {"date": "2026-10-01", "price": 550000},
-        ])
-        self.assertIsNone(original_price_from_history(history, 550000))
-        self.assertIsNone(original_price_from_history([], 550000))
 
 
 class TestDedupAndPaging(unittest.TestCase):
@@ -1249,294 +1186,12 @@ class TestTypeaheadXmlRound5(unittest.TestCase):
         self.assertEqual(TYPEAHEAD_API_TIMEOUT_MS, 30000)
 
 
-class TestDetailFailureDiagnosisRound5(unittest.TestCase):
-    """Round 5: failed detail loads log the same diagnostic fields.
-
-    The build 0.0.5 London re-trial (2026-11-28) had 10/10 detail
-    loads fail at ``page.goto`` (TargetClosedError) and the log
-    lines carried no diagnostic fields — the failure branches
-    never called ``diagnose_detail_page``. A failed load must now
-    log the same ``(next_data=..., history_keys=[...],
-    history_lists=..., raw_entries=..., parsed=...)`` fields as a
-    loaded page, so the two cases compare line-for-line.
-    """
-
-    def test_failed_diagnosis_has_same_keys_as_loaded_diagnosis(self):
-        failed = _failed_detail_diagnosis()
-        _detail, loaded = parse_detail_html_with_diagnosis(
-            "<html><body>no next data</body></html>")
-        self.assertEqual(set(failed.keys()), set(loaded.keys()))
-        self.assertEqual(failed["outcome"], DETAIL_OUTCOME_LOAD_FAILED)
-        self.assertFalse(failed["next_data_present"])
-        self.assertEqual(failed["history_key_hits"], [])
-        self.assertEqual(failed["history_lists_found"], 0)
-        self.assertEqual(failed["history_entries_raw"], 0)
-        self.assertEqual(failed["history_parsed"], 0)
-        self.assertEqual(failed["html_length"], 0)
-
-    def test_format_detail_log_same_shape_for_failed_and_loaded(self):
-        _detail, loaded = parse_detail_html_with_diagnosis(
-            "<html><body>no next data</body></html>")
-        loaded_line = _format_detail_log(
-            "12345678", loaded["outcome"], loaded)
-        failed_line = _format_detail_log(
-            "12345678", DETAIL_OUTCOME_LOAD_FAILED,
-            _failed_detail_diagnosis())
-        for line in (loaded_line, failed_line):
-            self.assertIn("(next_data=", line)
-            self.assertIn("history_keys=", line)
-            self.assertIn("history_lists=", line)
-            self.assertIn("raw_entries=", line)
-            self.assertIn("parsed=", line)
-        self.assertEqual(
-            failed_line,
-            "detail 12345678: detail_load_failed "
-            "(next_data=False, history_keys=[], history_lists=0, "
-            "raw_entries=0, parsed=0)")
-        self.assertEqual(
-            loaded_line,
-            "detail 12345678: detail_no_next_data "
-            "(next_data=False, history_keys=[], history_lists=0, "
-            "raw_entries=0, parsed=0)")
 
 
-class TestBrowserLivenessRound6(unittest.TestCase):
-    """Round 6: a failed detail load logs whether the browser is
-    still alive — the build 0.0.6 re-trial died 10/10 with
-    TargetClosedError and the log could not say whether the
-    browser itself was dead or only the page. ``_browser_liveness``
-    is a read-only probe (``is_connected`` / ``is_closed`` are
-    sync Playwright state reads, never a navigation) and must
-    never raise, so a dead browser cannot turn a diagnosis line
-    into a second failure."""
-
-    class _FakeBrowser:
-        def __init__(self, connected=True, exc=None):
-            self._connected = connected
-            self._exc = exc
-
-        def is_connected(self):
-            if self._exc is not None:
-                raise self._exc
-            return self._connected
-
-    class _FakePageState:
-        def __init__(self, closed=False, exc=None):
-            self._closed = closed
-            self._exc = exc
-
-        def is_closed(self):
-            if self._exc is not None:
-                raise self._exc
-            return self._closed
-
-    def test_alive_browser_open_page(self):
-        self.assertEqual(
-            _browser_liveness(
-                self._FakeBrowser(connected=True),
-                self._FakePageState(closed=False)),
-            "browser_alive=true, page_closed=false")
-
-    def test_dead_browser_closed_page(self):
-        # The TargetClosedError case the 0.0.6 trial hit: both
-        # probes agree the browser is gone.
-        self.assertEqual(
-            _browser_liveness(
-                self._FakeBrowser(connected=False),
-                self._FakePageState(closed=True)),
-            "browser_alive=false, page_closed=true")
-
-    def test_raising_probes_report_unknown_never_raise(self):
-        self.assertEqual(
-            _browser_liveness(
-                self._FakeBrowser(exc=RuntimeError("browser gone")),
-                self._FakePageState(exc=RuntimeError("page gone"))),
-            "browser_alive=unknown, page_closed=unknown")
 
 
-class TestDetailDiagnosis(unittest.TestCase):
-    """Round 4: priceHistory diagnosis — three cases, distinguishable.
-
-    The build 0.0.4 London re-trial pushed 10 rows with
-    priceHistory empty on all 10, and the logs could not say
-    whether (a) the detail pages failed to load, (b) they loaded
-    but carry no history, or (c) history is on the page but the
-    parser missed it. diagnose_detail_page classifies every detail
-    load into one of those outcomes, and parse_detail_next_data
-    gained a recursive fallback for case (c).
-    """
-
-    def _detail_html(self, property_data):
-        return _next_data_html(
-            {"props": {"pageProps": {"propertyData": property_data}}})
-
-    def test_history_ok_on_candidate_path(self):
-        detail, diagnosis = parse_detail_html_with_diagnosis(
-            self._detail_html({
-                "description": "Flat.",
-                "priceHistory": [
-                    {"date": "2026-09-01", "price": 600000},
-                    {"date": "2026-11-01", "price": 550000},
-                ],
-            }))
-        self.assertEqual(len(detail["priceHistory"]), 2)
-        self.assertEqual(diagnosis["outcome"], DETAIL_OUTCOME_OK)
-        self.assertTrue(diagnosis["next_data_present"])
-        self.assertTrue(diagnosis["property_node_found"])
-        self.assertEqual(diagnosis["history_parsed"], 2)
-        self.assertIn("props.pageProps.propertyData.priceHistory",
-                      diagnosis["history_key_hits"])
-
-    def test_nested_history_found_by_recursive_fallback(self):
-        # Case (c) fixed: the history list lives under a nesting
-        # none of the candidate paths guesses — the recursive
-        # fallback must still find it.
-        payload = {"props": {"pageProps": {"propertyData": {
-            "description": "Flat.",
-            "analytics": {"priceHistory": [
-                {"date": "2026-09-01", "price": 600000},
-                {"date": "2026-11-01", "price": 550000},
-            ]},
-        }}}}
-        detail = parse_detail_next_data(payload)
-        self.assertEqual(len(detail["priceHistory"]), 2)
-        self.assertEqual(detail["priceHistory"][0]["price"], 600000)
-        _detail2, diagnosis = parse_detail_html_with_diagnosis(
-            _next_data_html(payload))
-        self.assertEqual(diagnosis["outcome"], DETAIL_OUTCOME_OK)
-        self.assertEqual(diagnosis["history_parsed"], 2)
-
-    def test_loaded_page_without_history_keys_is_no_history(self):
-        # Case (b): a real detail page whose JSON carries no
-        # history key anywhere — the page genuinely has no history.
-        _detail, diagnosis = parse_detail_html_with_diagnosis(
-            self._detail_html({"description": "Flat, no history."}))
-        self.assertEqual(diagnosis["outcome"], DETAIL_OUTCOME_NO_HISTORY)
-        self.assertTrue(diagnosis["next_data_present"])
-        self.assertEqual(diagnosis["history_key_hits"], [])
-        self.assertEqual(diagnosis["history_parsed"], 0)
-
-    def test_no_next_data_is_its_own_outcome(self):
-        _detail, diagnosis = parse_detail_html_with_diagnosis(
-            "<html><body>no next data</body></html>")
-        self.assertEqual(diagnosis["outcome"], DETAIL_OUTCOME_NO_NEXT_DATA)
-        self.assertFalse(diagnosis["next_data_present"])
-        self.assertEqual(diagnosis["history_parsed"], 0)
-
-    def test_history_present_but_unparseable_is_parse_missed(self):
-        # Case (c) still open: history-shaped data IS on the page
-        # but no entry carries a parseable price — the parser, not
-        # the page, is the gap, and the outcome must say so.
-        _detail, diagnosis = parse_detail_html_with_diagnosis(
-            self._detail_html({"priceHistory": [
-                {"date": "2026-09-01", "note": "Reduced"},
-                {"date": "2026-11-01", "note": "Reduced again"},
-            ]}))
-        self.assertEqual(diagnosis["outcome"], DETAIL_OUTCOME_PARSE_MISSED)
-        self.assertEqual(diagnosis["history_entries_raw"], 2)
-        self.assertEqual(diagnosis["history_parsed"], 0)
-        self.assertEqual(diagnosis["history_lists_found"], 0)
-
-    def test_find_price_history_lists_ignores_unrelated_arrays(self):
-        # A "history" key holding plain strings is not price
-        # history: the recursive fallback must not false-positive.
-        self.assertEqual(find_price_history_lists(
-            {"props": {"pageProps": {"propertyData": {
-                "history": ["viewed", "saved"]}}}}), [])
-        self.assertEqual(find_price_history_lists(
-            {"props": {"pageProps": {}}}), [])
-
-    def test_display_price_string_entry_parses(self):
-        history = normalize_price_history([
-            {"date": "2026-09-01", "displayPrice": "£600,000"},
-            {"dateChanged": "2026-11-01", "price": 550000},
-        ])
-        self.assertEqual(len(history), 2)
-        self.assertEqual(history[0]["price"], 600000)
-        self.assertEqual(history[1]["date"], "2026-11-01")
-
-    def test_parse_detail_html_still_returns_detail_only(self):
-        detail = parse_detail_html(self._detail_html({
-            "priceHistory": [{"date": "2026-09-01", "price": 600000}],
-        }))
-        self.assertIsInstance(detail, dict)
-        self.assertEqual(len(detail["priceHistory"]), 1)
-
-    def test_outcome_constants_are_distinct_strings(self):
-        outcomes = {DETAIL_OUTCOME_OK, DETAIL_OUTCOME_NO_HISTORY,
-                    DETAIL_OUTCOME_PARSE_MISSED, DETAIL_OUTCOME_NO_NEXT_DATA,
-                    DETAIL_OUTCOME_LOAD_FAILED}
-        self.assertEqual(len(outcomes), 5)
 
 
-class TestDetailParsing(unittest.TestCase):
-    def _detail_html(self, property_data):
-        return _next_data_html(
-            {"props": {"pageProps": {"propertyData": property_data}}})
-
-    def test_price_history_and_tenure_from_detail(self):
-        detail = parse_detail_html(self._detail_html({
-            "description": "Spacious flat near the station.",
-            "priceHistory": [
-                {"date": "2026-09-01", "price": 600000},
-                {"date": "2026-11-01", "price": 550000},
-            ],
-            "tenure": {"tenureType": "Leasehold"},
-            "size": {"maximumSize": 850, "minimumSize": 820},
-        }))
-        self.assertEqual(detail["description"], "Spacious flat near the station.")
-        self.assertEqual(len(detail["priceHistory"]), 2)
-        self.assertEqual(detail["tenure"], "Leasehold")
-        self.assertEqual(detail["sizeSqft"], 850)
-
-    def test_sold_price_dict_and_flat(self):
-        detail = parse_detail_next_data(
-            {"props": {"pageProps": {"propertyData": {
-                "soldPrice": {"amount": 510000}}}}})
-        self.assertEqual(detail["soldPrice"], 510000)
-        detail2 = parse_detail_next_data(
-            {"props": {"pageProps": {"propertyData": {
-                "soldPrice": "£480,000"}}}})
-        self.assertEqual(detail2["soldPrice"], 480000)
-
-    def test_missing_detail_shape_is_empty_not_crash(self):
-        detail = parse_detail_html(_next_data_html(
-            {"props": {"pageProps": {}}}))
-        self.assertEqual(detail, {
-            "description": None, "priceHistory": [], "soldPrice": None,
-            "tenure": None, "sizeSqft": None,
-        })
-        detail2 = parse_detail_html("<html><body>no next data</body></html>")
-        self.assertEqual(detail2["priceHistory"], [])
-
-    def test_enrich_fills_only_empty_fields(self):
-        item = normalize_property(RM_PROP_A)
-        detail = {
-            "description": "Full description here.",
-            "priceHistory": [
-                {"date": "2026-09-01", "price": 600000, "label": None},
-                {"date": "2026-11-01", "price": 550000, "label": None},
-            ],
-            "soldPrice": 510000,
-            "tenure": "Leasehold",
-            "sizeSqft": 850,
-        }
-        enrich_from_detail(item, detail)
-        self.assertEqual(item["description"], "Full description here.")
-        self.assertEqual(item["originalPrice"], 600000)
-        self.assertEqual(item["soldPrice"], 510000)
-        self.assertEqual(item["tenure"], "Leasehold")
-        self.assertEqual(item["sizeSqft"], 850)
-        # List price is never overwritten by detail data.
-        self.assertEqual(item["price"], 550000)
-
-    def test_enrich_keeps_existing_tenure(self):
-        item = normalize_property({**RM_PROP_A, "tenure": "Freehold"})
-        enrich_from_detail(item, {
-            "description": None, "priceHistory": [], "soldPrice": None,
-            "tenure": "Leasehold", "sizeSqft": None,
-        })
-        self.assertEqual(item["tenure"], "Freehold")
 
 
 class TestIncremental(unittest.TestCase):
@@ -1664,71 +1319,10 @@ RM_PLAIN_HTML = (
 )
 
 
-class TestDetailBudgetsRound8(unittest.TestCase):
-    """The budgets are real constants now (60s per detail, 210s
-    per stage, 10s hard-backstop grace) — before round 8 no such
-    constant existed anywhere in the code."""
-
-    def test_budget_constants(self):
-        self.assertEqual(DETAIL_TIMEOUT_S, 60)
-        self.assertEqual(DETAIL_STAGE_BUDGET_S, 210)
-        self.assertEqual(DETAIL_HARD_TIMEOUT_GRACE_S, 10)
-
-    def test_challenge_outcome_is_distinct(self):
-        outcomes = {DETAIL_OUTCOME_OK, DETAIL_OUTCOME_NO_HISTORY,
-                    DETAIL_OUTCOME_PARSE_MISSED, DETAIL_OUTCOME_NO_NEXT_DATA,
-                    DETAIL_OUTCOME_LOAD_FAILED, DETAIL_OUTCOME_CHALLENGE}
-        self.assertEqual(len(outcomes), 6)
-        self.assertEqual(DETAIL_OUTCOME_CHALLENGE, "detail_challenge")
 
 
-class TestChallengeMarkersRound8(unittest.TestCase):
-    def test_generic_interstitial_markers(self):
-        for marker_html in (
-            "<html><body>Checking your browser before accessing</body></html>",
-            "<html><body>Please verify you are a human</body></html>",
-            "<html><body>We have detected unusual traffic</body></html>",
-        ):
-            with self.subTest(html=marker_html):
-                self.assertTrue(_challenge_present(marker_html, ""))
-        self.assertTrue(_challenge_present(
-            "<html><body>ok</body></html>", "Verify you are human"))
 
 
-class TestIsRealDetailPageRound8(unittest.TestCase):
-    """_is_real_detail_page: __NEXT_DATA__ first; price + property
-    title as the fallback for a detail served without its data tag.
-    A challenge / blank page shows neither."""
-
-    def test_next_data_is_real(self):
-        self.assertTrue(_is_real_detail_page(RM_DETAIL_HTML, "x"))
-
-    def test_price_plus_rightmove_title_is_real(self):
-        html = ("<html><body><span>£550,000</span></body></html>")
-        self.assertTrue(_is_real_detail_page(
-            html, "3 bed house for sale in London | Rightmove"))
-
-    def test_price_plus_for_sale_title_is_real(self):
-        html = ("<html><body><span>£550,000</span></body></html>")
-        self.assertTrue(_is_real_detail_page(
-            html, "3 bedroom house for sale in London"))
-
-    def test_price_without_title_is_not_real(self):
-        html = ("<html><body><span>£550,000</span></body></html>")
-        self.assertFalse(_is_real_detail_page(html, ""))
-        self.assertFalse(_is_real_detail_page(html, None))
-
-    def test_title_without_price_is_not_real(self):
-        self.assertFalse(_is_real_detail_page(
-            "<html><body>no price here</body></html>",
-            "3 bed house for sale in London | Rightmove"))
-
-    def test_challenge_page_is_not_real(self):
-        self.assertFalse(_is_real_detail_page(
-            RM_CHALLENGE_HTML, "Please verify you are a human"))
-
-    def test_empty_page_is_not_real(self):
-        self.assertFalse(_is_real_detail_page("", None))
 
 
 class _FakeLoadPage:
@@ -1830,867 +1424,115 @@ class TestLoadRealPageBudgetRound8(unittest.TestCase):
         _html, _title, _status, saw = self._load(page, budget_s=0.5)
         self.assertTrue(saw)
 
-    def test_detail_real_check_honoured_via_is_real(self):
-        # A detail page with price + title but NO __NEXT_DATA__:
-        # the strict check would poll the whole budget; the
-        # detail check accepts it on the first read.
-        priced = ("<html><body><span>£550,000</span></body></html>")
-        page = _FakeLoadPage(
-            [priced],
-            title="3 bed house for sale in London | Rightmove")
-        html, _t, _s, _saw = self._load(
-            page, budget_s=60, is_real=_is_real_detail_page)
-        self.assertEqual(html, priced)
-        self.assertEqual(page.content_calls, 2)  # 1 poll + final read
-        strict = _FakeLoadPage(
-            [priced],
-            title="3 bed house for sale in London | Rightmove")
-        self._load(strict, budget_s=0.5)
-        self.assertGreater(strict.content_calls, 2)
 
+class _FakeListOnlyPage:
+    """Minimal page for the list-only run_browser test: serves one
+    canned search page and records every goto URL."""
 
-class TestDetailEvidenceSuffixRound8(unittest.TestCase):
-    def test_suffix_carries_status_title_length_and_flag(self):
-        suffix = _detail_evidence_suffix(
-            200, "Please verify you are a human",
-            RM_CHALLENGE_HTML, True)
-        self.assertEqual(
-            suffix,
-            "(HTTP 200, title 'Please verify you are a human', "
-            f"html_len={len(RM_CHALLENGE_HTML)}, "
-            "next_data_substring=false, saw_challenge=true)")
+    def __init__(self, search_html, owner):
+        self._html = search_html
+        self._owner = owner
+        self.context = None
 
-    def test_suffix_tolerates_missing_values(self):
-        suffix = _detail_evidence_suffix(None, None, "", False)
-        self.assertIn("HTTP None", suffix)
-        self.assertIn("html_len=0", suffix)
-        self.assertIn("saw_challenge=false", suffix)
+    async def goto(self, url, wait_until=None, timeout=None):
+        self._owner.goto_urls.append(url)
+        return type("Resp", (), {"status": 200})()
 
+    async def content(self):
+        return self._html
 
-def _round8_items(n):
-    out = []
-    for i in range(n):
-        prop = {**RM_PROP_A, "id": 10000000 + i,
-                "propertyUrl": f"/properties/{10000000 + i}"}
-        out.append(normalize_property(prop))
-    return out
+    async def title(self):
+        return "Properties For Sale in London | Rightmove"
 
+    async def wait_for_timeout(self, ms):
+        return None
 
-class TestEnrichDetailsAndPushRound8(unittest.TestCase):
-    """Round 8 (a)+(c): challenge split out of load_failed with
-    evidence on the line; streaming push — every item is pushed
-    right after its detail attempt, and a stage-budget exhaustion
-    or a platform kill never loses rows already pushed."""
+    async def close(self):
+        return None
 
-    def _run(self, items, load_detail, **kwargs):
-        pushed: list[dict] = []
-        logs: list[str] = []
 
-        async def push(item):
-            pushed.append(item)
+class _FakeListOnlyBrowser:
+    """AsyncCamoufox stand-in: new_page() returns the fake page."""
 
-        def log(msg):
-            logs.append(msg)
+    def __init__(self, search_html):
+        self.goto_urls = []
+        self._html = search_html
 
-        counts = asyncio.run(_enrich_details_and_push(
-            items, load_detail=load_detail, push=push, log=log, **kwargs))
-        return pushed, logs, counts
+    async def __aenter__(self):
+        return self
 
-    def test_real_detail_enriches_and_pushes(self):
-        async def load(item):
-            return (RM_DETAIL_HTML, "3 bed flat | Rightmove", 200, False)
+    async def __aexit__(self, *exc):
+        return False
 
-        pushed, logs, counts = self._run(_round8_items(1), load)
-        self.assertEqual(len(pushed), 1)
-        self.assertEqual(len(pushed[0]["priceHistory"]), 2)
-        self.assertEqual(pushed[0]["originalPrice"], 600000)
-        self.assertEqual(counts["attempted"], 1)
-        self.assertEqual(counts["loaded"], 1)
-        self.assertEqual(counts["with_history"], 1)
-        self.assertIn("detail_history_ok", "\n".join(logs))
-        self.assertIn(
-            "details: 1 attempted, 1 loaded, 1 with priceHistory>0",
-            logs[-1])
+    async def new_page(self):
+        return _FakeListOnlyPage(self._html, self)
 
-    def test_challenge_page_counts_challenged_with_evidence(self):
-        async def load(item):
-            return (RM_CHALLENGE_HTML,
-                    "Please verify you are a human", 200, True)
 
-        pushed, logs, counts = self._run(_round8_items(1), load)
-        self.assertEqual(len(pushed), 1)
-        self.assertEqual(pushed[0]["priceHistory"], [])  # list data kept
-        self.assertEqual(counts["challenged"], 1)
-        self.assertEqual(counts["failed"], 0)
-        self.assertEqual(counts["no_next_data"], 0)
-        joined = "\n".join(logs)
-        self.assertIn("detail_challenge", joined)
-        self.assertIn("(challenge page, keeping list data)", joined)
-        self.assertIn("HTTP 200", joined)
-        self.assertIn("title 'Please verify you are a human'", joined)
-        self.assertIn(f"html_len={len(RM_CHALLENGE_HTML)}", joined)
-        self.assertIn("saw_challenge=true", joined)
-        self.assertIn("1 challenged, 0 failed to load", logs[-1])
+class TestListOnlyRound12(unittest.TestCase):
+    """Round 12 (2026-11-28): list-only — no detail page is ever
+    loaded, priceHistory is always [], the dead inputs are gone."""
 
-    def test_plain_page_without_next_data_counts_no_next_data(self):
-        async def load(item):
-            return (RM_PLAIN_HTML, "Something else", 200, False)
-
-        pushed, logs, counts = self._run(_round8_items(1), load)
-        self.assertEqual(len(pushed), 1)
-        self.assertEqual(counts["no_next_data"], 1)
-        self.assertEqual(counts["failed"], 0)
-        self.assertEqual(counts["challenged"], 0)
-        joined = "\n".join(logs)
-        self.assertIn("detail_no_next_data", joined)
-        self.assertIn("page loaded but no __NEXT_DATA__", joined)
-        self.assertIn("HTTP 200", joined)
-        self.assertIn("saw_challenge=false", joined)
-
-    def test_load_exception_counts_failed_and_still_pushes(self):
-        async def load(item):
-            raise RuntimeError("boom")
-
-        pushed, logs, counts = self._run(_round8_items(1), load)
-        self.assertEqual(len(pushed), 1)
-        self.assertEqual(counts["failed"], 1)
-        self.assertIn("boom", "\n".join(logs))
-        self.assertIn("detail_load_failed", "\n".join(logs))
-
-    def test_per_detail_timeout_counts_failed_and_still_pushes(self):
-        # The 0.0.7 shape, shrunk: a load that never returns must
-        # be cut by the hard backstop, not hang the run.
-        import time
-
-        async def load(item):
-            await asyncio.sleep(3600)
-
-        start = time.monotonic()
-        pushed, logs, counts = self._run(
-            _round8_items(1), load,
-            detail_timeout_s=0.05, hard_timeout_grace_s=0.05)
-        elapsed = time.monotonic() - start
-        self.assertEqual(len(pushed), 1)
-        self.assertEqual(counts["failed"], 1)
-        self.assertIn("detail timed out after 0.05s", "\n".join(logs))
-        self.assertLess(elapsed, 2.0)
-
-    def test_stage_budget_pushes_remaining_unenriched(self):
-        # Fake clock: each load advances it 100s; stage budget
-        # 210s from 1000 -> items 1-3 attempted (1000/1100/1200
-        # < 1210), item 4 hits the deadline and is pushed as-is.
-        clock = [1000.0]
-
-        def now():
-            return clock[0]
-
-        async def load(item):
-            clock[0] += 100
-            return (RM_DETAIL_HTML, "3 bed flat | Rightmove", 200, False)
-
-        items = _round8_items(4)
-        pushed, logs, counts = self._run(
-            items, load, stage_budget_s=210, now=now)
-        self.assertEqual([p["id"] for p in pushed],
-                         [it["id"] for it in items])
-        self.assertEqual(counts["attempted"], 3)
-        for item in pushed[:3]:
-            self.assertEqual(len(item["priceHistory"]), 2)
-        self.assertEqual(pushed[3]["priceHistory"], [])  # unenriched
-        self.assertIn("stage budget exhausted", "\n".join(logs))
-        self.assertIn("remaining 1 listing(s) without details",
-                      "\n".join(logs))
-
-    def test_platform_kill_propagates_but_earlier_rows_survive(self):
-        # Simulates the 0.0.7 kill: CancelledError on the 2nd
-        # item must propagate (not be swallowed as "failed") while
-        # the 1st item — already pushed — stays pushed.
-        calls: list[str] = []
-
-        async def load(item):
-            calls.append(item["id"])
-            if len(calls) == 2:
-                raise asyncio.CancelledError()
-            return (RM_DETAIL_HTML, "3 bed flat | Rightmove", 200, False)
-
-        pushed: list[dict] = []
-        logs: list[str] = []
-
-        async def push(item):
-            pushed.append(item)
-
-        with self.assertRaises(asyncio.CancelledError):
-            asyncio.run(_enrich_details_and_push(
-                _round8_items(3), load_detail=load,
-                push=push, log=logs.append))
-        self.assertEqual([p["id"] for p in pushed], ["10000000"])
-
-    def test_item_without_url_pushed_without_load_call(self):
-        calls: list[str] = []
-
-        async def load(item):
-            calls.append(item["id"])
-            return (RM_DETAIL_HTML, "t", 200, False)
-
-        item = normalize_property({"id": 5, "displayAddress": "No URL"})
-        item["listingUrl"] = None  # normalize builds one from the id
-        self.assertIsNone(item["listingUrl"])
-        pushed, _logs, counts = self._run([item], load)
-        self.assertEqual(calls, [])
-        self.assertEqual(len(pushed), 1)
-        self.assertEqual(counts["attempted"], 0)
-
-    def test_mixed_summary_line(self):
-        async def load(item):
-            if item["id"] == "10000000":
-                return (RM_DETAIL_HTML, "t", 200, False)
-            return (RM_CHALLENGE_HTML, "Please verify", 200, True)
-
-        _pushed, logs, counts = self._run(_round8_items(2), load)
-        self.assertEqual(
-            logs[-1],
-            "details: 2 attempted, 1 loaded, 1 with priceHistory>0, "
-            "0 loaded but no history on page, "
-            "0 history present but unparsed, "
-            "0 loaded but no __NEXT_DATA__, "
-            "1 challenged, 0 failed to load")
-        self.assertEqual(counts["loaded"], 1)
-        self.assertEqual(counts["challenged"], 1)
-
-
-class TestDetailEvidenceRound9(unittest.TestCase):
-    """Round 9: the 0.0.8 trial shape.
-
-    The build 0.0.8 re-trial (three cities, 10 rows each) came
-    back with priceHistory 0/30 and NO evidence suffix anywhere
-    in the log — every detail line was the bare
-    "(next_data=False, history_keys=[], ...)". Root cause: the
-    suffix was wired only into the challenge and else branches,
-    but all 10 details per city went through the LOADED branch
-    (summary: "10 loaded"): the page passed
-    _is_real_detail_page via price + Rightmove title while
-    _extract_next_data returned None. These tests pin the
-    trial shape (priced page, Rightmove title, no __NEXT_DATA__)
-    through the loaded branch and require the suffix on its
-    line, plus the new next_data_substring flag that tells
-    "tag present but unparsed" from "no tag at all".
-    """
-
-    # The 0.0.8 trial shape: loads fast (goto OK, 200), carries
-    # a GBP price and a Rightmove title, but no __NEXT_DATA__.
-    PRICED_NO_NEXT_DATA = (
-        "<html><head><title>3 bed house for sale in London | Rightmove"
-        "</title></head><body><span>£550,000</span><p>Some text.</p>"
-        "</body></html>"
-    )
-    # Same shape, but the literal __NEXT_DATA__ DOES occur in the
-    # HTML (body text, not a parseable script tag): the tag is
-    # present as a string yet the extractor finds nothing.
-    SUBSTRING_BUT_UNPARSED = (
-        "<html><head><title>3 bed house for sale in London | Rightmove"
-        "</title></head><body><span>£550,000</span>"
-        "<p>__NEXT_DATA__ is missing</p></body></html>"
-    )
-
-    def _run(self, items, load_detail, **kwargs):
-        pushed: list[dict] = []
-        logs: list[str] = []
-
-        async def push(item):
-            pushed.append(item)
-
-        def log(msg):
-            logs.append(msg)
-
-        counts = asyncio.run(_enrich_details_and_push(
-            items, load_detail=load_detail, push=push, log=log, **kwargs))
-        return pushed, logs, counts
-
-    def test_loaded_branch_no_next_data_line_carries_evidence(self):
-        # The exact 0.0.8 trial line, before this round:
-        # "detail 12345678: detail_no_next_data (next_data=False,
-        # history_keys=[], history_lists=0, raw_entries=0,
-        # parsed=0)" — no HTTP status, title, html_len or
-        # saw_challenge. The loaded branch must now carry them.
-        async def load(item):
-            return (self.PRICED_NO_NEXT_DATA,
-                    "3 bed house for sale in London | Rightmove", 200, False)
-
-        pushed, logs, counts = self._run(_round8_items(1), load)
-        self.assertEqual(len(pushed), 1)
-        self.assertEqual(counts["loaded"], 1)
-        self.assertEqual(counts["no_next_data"], 1)
-        self.assertEqual(counts["challenged"], 0)
-        self.assertEqual(counts["failed"], 0)
-        detail_lines = [l for l in logs
-                        if l.startswith("detail 10000000:")
-                        and "page-structure" not in l]
-        self.assertEqual(len(detail_lines), 1)
-        # Round 10: the same loaded no-next-data case also logs
-        # one page-structure line right after the detail line
-        # (this fixture page has no <script> tags at all).
-        structure_lines = [l for l in logs if "page-structure" in l]
-        self.assertEqual(len(structure_lines), 1)
-        self.assertIn("n=0", structure_lines[0])
-        self.assertLessEqual(len(structure_lines[0]), 300)
-        self.assertIn("priceHistory=false", structure_lines[0])
-        line = detail_lines[0]
-        self.assertIn("detail_no_next_data", line)
-        self.assertIn("(next_data=False, history_keys=[], "
-                      "history_lists=0, raw_entries=0, parsed=0)", line)
-        self.assertIn("HTTP 200", line)
-        self.assertIn("title '3 bed house for sale in London | Rightmove'",
-                      line)
-        self.assertIn(f"html_len={len(self.PRICED_NO_NEXT_DATA)}", line)
-        self.assertIn("next_data_substring=false", line)
-        self.assertIn("saw_challenge=false", line)
-
-    def test_substring_present_but_unparsed_is_flagged(self):
-        # Tag string present, extractor finds nothing: the suffix
-        # must say next_data_substring=true so the next trial can
-        # tell this apart from "no tag at all" (false).
-        async def load(item):
-            return (self.SUBSTRING_BUT_UNPARSED,
-                    "3 bed house for sale in London | Rightmove", 200, False)
-
-        _pushed, logs, counts = self._run(_round8_items(1), load)
-        self.assertEqual(counts["loaded"], 1)
-        self.assertEqual(counts["no_next_data"], 1)
-        line = [l for l in logs
-                if l.startswith("detail 10000000:")][0]
-        self.assertIn("next_data=False", line)
-        self.assertIn("next_data_substring=true", line)
-
-    def test_extract_next_data_tolerates_attribute_order(self):
-        # A detail page whose script tag carries attributes
-        # BEFORE id (e.g. type first) must still parse — the old
-        # regex required id immediately after "<script ".
-        payload = {"props": {"pageProps": {"propertyData": {
-            "priceHistory": [{"date": "2026-09-01", "price": 600000}]}}}}
-        html = (
-            "<html><head>"
-            '<script type="application/json" id="__NEXT_DATA__">'
-            + json.dumps(payload) +
-            "</script></head><body></body></html>"
-        )
-        data = _extract_next_data(html)
-        self.assertIsNotNone(data)
-        self.assertEqual(
-            data["props"]["pageProps"]["propertyData"]["priceHistory"],
-            [{"date": "2026-09-01", "price": 600000}])
-        # The old tag form still parses (no regression).
-        self.assertIsNotNone(_extract_next_data(RM_DETAIL_HTML))
-
-    def test_slow_page_cut_by_hard_backstop_and_still_pushed(self):
-        # Task 3: a slow detail page that never returns
-        # __NEXT_DATA__ must be cut by the per-detail timeout
-        # (hard backstop), not hang the stage — and the row must
-        # still be pushed, unenriched, without history.
-        import time
-
-        async def load(item):
-            await asyncio.sleep(0.3)
-            return (self.PRICED_NO_NEXT_DATA, "t", 200, False)
-
-        start = time.monotonic()
-        pushed, logs, counts = self._run(
-            _round8_items(1), load,
-            detail_timeout_s=0.05, hard_timeout_grace_s=0.05)
-        elapsed = time.monotonic() - start
-        self.assertEqual(len(pushed), 1)
-        self.assertEqual(pushed[0]["priceHistory"], [])
-        self.assertEqual(counts["failed"], 1)
-        self.assertEqual(counts["attempted"], 1)
-        self.assertIn("detail timed out after 0.05s", "\n".join(logs))
-        self.assertIn("detail_load_failed", "\n".join(logs))
-        self.assertLess(elapsed, 2.0)
-
-    def test_each_push_logged_in_order(self):
-        # Task 4: one "pushed <id>" line per pushed row, in
-        # order, each after its detail line — the next trial's
-        # log must prove streaming push directly.
-        async def load(item):
-            return (RM_DETAIL_HTML, "3 bed flat | Rightmove", 200, False)
-
-        pushed, logs, counts = self._run(_round8_items(3), load)
-        self.assertEqual(len(pushed), 3)
-        pushed_lines = [l for l in logs if l.startswith("pushed ")]
-        self.assertEqual(pushed_lines,
-                         ["pushed 10000000", "pushed 10000001",
-                          "pushed 10000002"])
-        detail_idx = [i for i, l in enumerate(logs)
-                      if l.startswith("detail 10000000:")][0]
-        pushed_idx = logs.index("pushed 10000000")
-        self.assertLess(detail_idx, pushed_idx)
-        self.assertIn("3 attempted, 3 loaded, 3 with priceHistory>0",
-                      logs[-1])
-
-    def test_platform_kill_logs_only_rows_pushed_before_kill(self):
-        # Same kill shape as the round-8 test, plus the log
-        # evidence: the pushed line for the 1st row is in the
-        # log, no pushed line exists for the row the kill hit.
-        calls: list[str] = []
-
-        async def load(item):
-            calls.append(item["id"])
-            if len(calls) == 2:
-                raise asyncio.CancelledError()
-            return (RM_DETAIL_HTML, "3 bed flat | Rightmove", 200, False)
-
-        pushed: list[dict] = []
-        logs: list[str] = []
-
-        async def push(item):
-            pushed.append(item)
-
-        with self.assertRaises(asyncio.CancelledError):
-            asyncio.run(_enrich_details_and_push(
-                _round8_items(3), load_detail=load,
-                push=push, log=logs.append))
-        self.assertEqual([p["id"] for p in pushed], ["10000000"])
-        self.assertIn("pushed 10000000", logs)
-        self.assertNotIn("pushed 10000001", logs)
-        self.assertNotIn("pushed 10000002", logs)
-
-    def test_stage_budget_logs_pushed_for_unenriched_remainder(self):
-        # Fake clock (same shape as the round-8 stage test): the
-        # 4th item is pushed unenriched when the budget runs out
-        # — and its pushed line must still appear, marked
-        # unenriched, so the log's pushed-line count equals the
-        # row count even when the stage is cut short.
-        clock = [1000.0]
-
-        def now():
-            return clock[0]
-
-        async def load(item):
-            clock[0] += 100
-            return (RM_DETAIL_HTML, "3 bed flat | Rightmove", 200, False)
-
-        items = _round8_items(4)
-        pushed, logs, counts = self._run(
-            items, load, stage_budget_s=210, now=now)
-        self.assertEqual([p["id"] for p in pushed],
-                         [it["id"] for it in items])
-        self.assertEqual(counts["attempted"], 3)
-        self.assertEqual(pushed[3]["priceHistory"], [])
-        pushed_lines = [l for l in logs if l.startswith("pushed ")]
-        self.assertEqual(len(pushed_lines), 4)
-        self.assertEqual(pushed_lines[3],
-                         "pushed 10000003 "
-                         "(unenriched: stage budget exhausted)")
-
-
-class TestDetailPageStructureRound10(unittest.TestCase):
-    """Round 10: the 0.0.9 trial proved the detail page is real
-    (HTTP 200, property title, 400–890 KB) yet carries no
-    __NEXT_DATA__ at all — so the Actor now logs what IS on the
-    page. Diagnosis only: no parse target is added, no key is
-    invented. The fixture below is synthetic (it only exercises
-    the inventory code); it claims nothing about Rightmove's real
-    page shape."""
-
-    # 0.0.9-shaped page: priced, Rightmove title, no __NEXT_DATA__.
-    # One JSON-LD block, one inline JSON blob that happens to
-    # contain the literal "priceHistory" under an unguessed key,
-    # one external script, and visible "Added on / Reduced on"
-    # date lines in the body.
-    RM_STRUCTURE_HTML = (
-        "<html><head><title>3 bed flat for sale | Rightmove</title>"
-        '<script type="application/ld+json">'
-        '{"@type": "RealEstateListing"}'
-        "</script>"
-        '<script src="https://static.rightmove.co.uk/bundle.js?v=1">'
-        "</script>"
-        '<script type="application/json">'
-        '{"someState": {"priceHistory": [{"date": "2026-09-01", '
-        '"price": 600000}]}, "otherState": {"a": 1}}'
-        "</script>"
-        "</head><body><p>£550,000</p>"
-        "<p>Added on 01 September 2026</p>"
-        "<p>Reduced on 01 November 2026</p>"
-        "</body></html>"
-    )
-
-    def _run(self, items, load_detail, **kwargs):
-        pushed: list[dict] = []
-        logs: list[str] = []
-
-        async def push(item):
-            pushed.append(item)
-
-        def log(msg):
-            logs.append(msg)
-
-        counts = asyncio.run(_enrich_details_and_push(
-            items, load_detail=load_detail, push=push, log=log, **kwargs))
-        return pushed, logs, counts
-
-    def test_empty_html_never_raises(self):
-        structure = diagnose_detail_page_structure("")
-        self.assertEqual(structure["script_count"], 0)
-        self.assertEqual(structure["scripts"], [])
-        self.assertEqual(structure["json_ld_types"], [])
-        self.assertEqual(structure["largest_inline_scripts"], [])
-        self.assertTrue(structure["contains"])
-        self.assertFalse(any(structure["contains"].values()))
-        self.assertIn("page-structure", _format_detail_structure_log(
-            "1", structure))
-        line = _format_detail_structure_log("1", structure)
-        self.assertLessEqual(len(line), 300)
-        # The full contains dict is on the line even for an empty
-        # page — every marker key, all false.
-        for key in structure["contains"]:
-            self.assertIn(f"{key}=false", line)
-
-    def test_009_shape_page_inventory(self):
-        structure = diagnose_detail_page_structure(self.RM_STRUCTURE_HTML)
-        self.assertEqual(structure["script_count"], 3)
-        self.assertEqual(structure["json_ld_types"], ["RealEstateListing"])
-        ext = [s for s in structure["scripts"] if s["src"]]
-        self.assertEqual(len(ext), 1)
-        self.assertIn("bundle.js", ext[0]["src"])
-        self.assertNotIn("?v=1", ext[0]["src"])  # query stripped
-        self.assertTrue(structure["contains"]["priceHistory"])
-        self.assertFalse(structure["contains"]["soldPrice"])
-        self.assertFalse(structure["contains"]["__next_f"])
-        self.assertTrue(structure["contains"]["application/ld+json"])
-        self.assertTrue(structure["contains"]["reduced on"])
-        self.assertTrue(structure["contains"]["added on"])
-        self.assertFalse(structure["contains"]["price history"])
-        # Largest inline script is the JSON blob (object, top keys
-        # are the blob's own keys — no carrier name is asserted).
-        largest = structure["largest_inline_scripts"][0]
-        self.assertEqual(largest["json_kind"], "object")
-        self.assertIn("someState", largest["json_top_keys"])
-        line = _format_detail_structure_log("12345678", structure)
-        self.assertIn("detail 12345678: page-structure", line)
-        self.assertIn("n=3", line)
-        self.assertNotIn("scripts=", line)
-        self.assertIn("RealEstateListing", line)
-        self.assertIn("priceHistory=true", line)
-        self.assertIn("soldPrice=false", line)
-        # Round 11: the compact line fits the platform log — the
-        # whole line, contains included, survives truncation.
-        self.assertLessEqual(len(line), 300)
-        # The largest (JSON) blob's top keys are on the line — the
-        # carrier evidence. The second entry's "@type" key may be
-        # trimmed by the budget enforcer (it duplicates ld=[...]).
-        self.assertIn("someState", line)
-        self.assertIn("otherState", line)
-        # Every contains marker key is on the line, true or false.
-        for key in structure["contains"]:
-            self.assertIn(f"{key}=", line)
-
-    def test_json_ld_graph_and_list_forms(self):
-        html = (
-            '<script type="application/ld+json">{"@graph": ['
-            '{"@type": "Product"}, {"@type": ["Offer", "Thing"]}]}'
-            "</script>"
-            '<script type="application/ld+json">[{"@type": "Product"}]'
-            "</script>"
-        )
-        structure = diagnose_detail_page_structure(html)
-        # @type values deduplicated, order preserved.
-        self.assertEqual(structure["json_ld_types"],
-                         ["Product", "Offer", "Thing"])
-
-    def test_malformed_blocks_never_raise(self):
-        html = (
-            '<script type="application/ld+json">{not json</script>'
-            "<script>var x = 1;"
-            "<html><head><title>broken</title></head><body>"
-            "<p>£500,000</p></body></html>"
-        )
-        structure = diagnose_detail_page_structure(html)
-        self.assertEqual(structure["json_ld_types"], [])
-        self.assertEqual(structure["script_count"], 1)
-        line = _format_detail_structure_log("1", structure)
-        self.assertIn("page-structure", line)
-
-    def test_script_cap(self):
-        html = "".join(
-            f'<script src="/s{i}.js"></script>' for i in range(60))
-        structure = diagnose_detail_page_structure(html)
-        self.assertEqual(structure["script_count"], 60)
-        self.assertEqual(len(structure["scripts"]), 50)
-        line = _format_detail_structure_log("1", structure)
-        # Round 11: the line no longer lists scripts at all — only
-        # the count — so no script src can appear on it, and the
-        # whole line still fits the platform log.
-        self.assertIn("n=60", line)
-        self.assertEqual(line.count("/s"), 0)
-        self.assertLessEqual(len(line), 300)
-
-    def test_structure_line_budget_enforcer_trims_lowest_priority(self):
-        # Moderate worst case: 2 JSON-LD types, 3 large inline
-        # scripts with long top keys, all contains markers false.
-        # The line must fit 300 chars, the contains dict must stay
-        # complete, all 3 largest entries must stay — what gets
-        # trimmed is keys first, then the extra JSON-LD type.
-        structure = {
-            "script_count": 99,
-            "scripts": [],
-            "json_ld_types": ["RealEstateListing", "Offer"],
-            "largest_inline_scripts": [
-                {"length": 90000, "json_kind": "object",
-                 "json_top_keys": ["priceChangeHistory", "propertyData",
-                                   "someOtherLongKey"], "starts_with": ""},
-                {"length": 80000, "json_kind": "object",
-                 "json_top_keys": ["anotherKey", "moreKeys"],
-                 "starts_with": ""},
-                {"length": 50000, "json_kind": "not-json",
-                 "json_top_keys": [], "starts_with": ""},
-            ],
-            "contains": {key: False for key in (
-                "priceHistory", "priceChanges", "priceChangeHistory",
-                "soldPrice", "propertyData", "__next_f",
-                "application/ld+json", "price history", "reduced on",
-                "added on")},
-        }
-        line = _format_detail_structure_log("12345678", structure)
-        self.assertLessEqual(len(line), 300)
-        self.assertIn("n=99", line)
-        self.assertIn("90000/obj", line)
-        self.assertIn("80000/obj", line)
-        self.assertIn("50000/js", line)
-        # Keys were trimmed (neither entry's key names survive),
-        # and the second ld type is capped to "+1", not dropped
-        # silently — the reader can see something was cut.
-        self.assertNotIn("someOtherLongKey", line)
-        self.assertNotIn("anotherKey", line)
-        self.assertNotIn("Offer", line)
-        self.assertIn("+1]", line)
-        for key in structure["contains"]:
-            self.assertIn(f"{key}=false", line)
-
-    def test_structure_line_budget_enforcer_drops_smallest_largest(self):
-        # Extreme case: 6-digit lengths on top of the moderate
-        # case — after keys and the extra ld type are gone the
-        # line is still over budget, so the smallest largest
-        # entry is dropped (first entries survive).
-        structure = {
-            "script_count": 99,
-            "scripts": [],
-            "json_ld_types": ["RealEstateListing", "Offer"],
-            "largest_inline_scripts": [
-                {"length": 120000, "json_kind": "object",
-                 "json_top_keys": ["priceChangeHistory", "propertyData"],
-                 "starts_with": ""},
-                {"length": 80000, "json_kind": "object",
-                 "json_top_keys": ["anotherKey", "moreKeys"],
-                 "starts_with": ""},
-                {"length": 50000, "json_kind": "not-json",
-                 "json_top_keys": [], "starts_with": ""},
-            ],
-            "contains": {key: False for key in (
-                "priceHistory", "priceChanges", "priceChangeHistory",
-                "soldPrice", "propertyData", "__next_f",
-                "application/ld+json", "price history", "reduced on",
-                "added on")},
-        }
-        line = _format_detail_structure_log("12345678", structure)
-        self.assertLessEqual(len(line), 300)
-        self.assertIn("120000/obj", line)
-        self.assertIn("80000/obj", line)
-        self.assertNotIn("50000/js", line)
-        for key in structure["contains"]:
-            self.assertIn(f"{key}=false", line)
-
-    def test_structure_line_keys_only_when_json(self):
-        # A big NOT-JSON inline script must contribute length +
-        # kind only: no key names may leak onto the line, even
-        # when the script source literally contains a key-like
-        # word (the old format's starts_with is gone too).
-        html = ("<script>var someState = {priceHistory: []}; // "
-                + "x" * 5000 + "</script>")
-        structure = diagnose_detail_page_structure(html)
-        self.assertEqual(
-            structure["largest_inline_scripts"][0]["json_kind"],
-            "not-json")
-        line = _format_detail_structure_log("1", structure)
-        self.assertIn("/js", line)
-        self.assertNotIn("someState", line)
-        self.assertNotIn("keys=", line)
-        self.assertLessEqual(len(line), 300)
-
-    def test_structure_does_not_change_parsing(self):
-        # The fixture page literally contains "priceHistory" in an
-        # inline blob — the parser must STILL return nothing: the
-        # structure diagnosis never feeds parsing, so no new carrier
-        # is smuggled in through the back door.
-        detail = parse_detail_html(self.RM_STRUCTURE_HTML)
-        self.assertEqual(detail["priceHistory"], [])
-        self.assertIsNone(detail["description"])
-        self.assertIsNone(detail["soldPrice"])
-
-    def test_wiring_loaded_branch_logs_structure_line(self):
-        async def load(item):
-            return (self.RM_STRUCTURE_HTML,
-                    "3 bed flat for sale | Rightmove", 200, False)
-
-        pushed, logs, counts = self._run(_round8_items(1), load)
-        self.assertEqual(len(pushed), 1)
-        self.assertEqual(pushed[0]["priceHistory"], [])
-        self.assertEqual(counts["no_next_data"], 1)
-        self.assertEqual(counts["loaded"], 1)
-        joined = "\n".join(logs)
-        self.assertIn("detail_no_next_data", joined)
-        structure_lines = [l for l in logs if "page-structure" in l]
-        self.assertEqual(len(structure_lines), 1)
-        detail_idx = next(i for i, l in enumerate(logs)
-                          if "detail_no_next_data" in l)
-        struct_idx = logs.index(structure_lines[0])
-        self.assertGreater(struct_idx, detail_idx)
-        self.assertIn("RealEstateListing", structure_lines[0])
-        self.assertIn("priceHistory=true", structure_lines[0])
-        self.assertLessEqual(len(structure_lines[0]), 300)
-        # Round 11: the response sniffer lives in run_browser, not
-        # in _enrich_details_and_push — no api-response line here.
-        self.assertFalse([l for l in logs if "api-response" in l])
-
-    def test_wiring_history_ok_logs_no_structure_line(self):
-        async def load(item):
-            return (RM_DETAIL_HTML, "3 bed flat | Rightmove", 200, False)
-
-        _pushed, logs, counts = self._run(_round8_items(1), load)
-        self.assertEqual(counts["with_history"], 1)
-        self.assertFalse([l for l in logs if "page-structure" in l])
-
-    def test_wiring_challenge_logs_no_structure_line(self):
-        async def load(item):
-            return (RM_CHALLENGE_HTML,
-                    "Please verify you are a human", 200, True)
-
-        _pushed, logs, counts = self._run(_round8_items(1), load)
-        self.assertEqual(counts["challenged"], 1)
-        self.assertFalse([l for l in logs if "page-structure" in l])
-
-
-class TestDetailResponseSniffingRound11(unittest.TestCase):
-    """Round 11: detail-page response sniffing (diagnosis only).
-
-    The page is a React shell with no data JSON in the HTML, so
-    the data may arrive over a later network request. The sniffer
-    logs one compact line per JSON response (URL host+path +
-    top-level keys only) — no body, price, or personal data is
-    ever stored, and nothing sniffed feeds the parser. These
-    tests use fake response objects: the real listener lives in
-    run_browser, which unit tests cannot drive.
-    """
-
-    class _FakeResponse:
-        def __init__(self, url, body=None, body_error=None):
-            self.url = url
-            self._body = body
-            self._body_error = body_error
-
-        async def body(self):
-            if self._body_error is not None:
-                raise self._body_error
-            return self._body
-
-    def _run_log(self, responses):
-        logs: list[str] = []
-        asyncio.run(_log_sniffed_responses("12345678", responses,
-                                           logs.append))
-        return logs
-
-    def test_summarize_object_caps_keys(self):
-        body = json.dumps({f"k{i}": i for i in range(12)}).encode()
-        summary = _summarize_json_body(body)
-        self.assertEqual(summary["kind"], "object")
-        self.assertEqual(len(summary["keys"]), 10)
-        self.assertEqual(summary["keys"][0], "k0")
-        self.assertIsNone(summary["len"])
-
-    def test_summarize_array_uses_first_item_keys(self):
-        body = json.dumps([{"a": 1, "b": 2}, {"a": 3}]).encode()
-        summary = _summarize_json_body(body)
-        self.assertEqual(summary["kind"], "array")
-        self.assertEqual(summary["len"], 2)
-        self.assertEqual(summary["keys"], ["a", "b"])
-
-    def test_summarize_non_json_is_none(self):
-        self.assertIsNone(_summarize_json_body(b"<html>nope</html>"))
-        self.assertIsNone(_summarize_json_body(b"5"))
-        self.assertIsNone(_summarize_json_body(b""))
-
-    def test_sniffed_url_strips_query_and_caps(self):
-        url = ("https://api.rightmove.co.uk/api/_search?"
-               "locationIdentifier=REGION%5E87490&" + "x" * 200)
-        short = _sniffed_response_url(url)
-        self.assertTrue(short.startswith("api.rightmove.co.uk/api/_search"))
-        self.assertNotIn("locationIdentifier", short)
-        self.assertLessEqual(len(short), 120)
-
-    def test_format_object_and_array_lines(self):
-        line = _format_sniffed_response_log(
-            "1", "https://api.rightmove.co.uk/api/property/123",
-            {"kind": "object", "keys": ["propertyData"], "len": None})
-        self.assertEqual(
-            line, "detail 1: api-response "
-            "api.rightmove.co.uk/api/property/123 keys=['propertyData']")
-        line = _format_sniffed_response_log(
-            "1", "https://api.rightmove.co.uk/api/search",
-            {"kind": "array", "keys": ["id"], "len": 24})
-        self.assertIn("array n=24 keys=['id']", line)
-        self.assertEqual(
-            _format_sniffed_response_log("1", "https://x.co.uk/a", None),
-            "detail 1: api-response x.co.uk/a not-json")
-
-    def test_log_none_when_no_json_responses(self):
-        # Absence is evidence too: no API traffic behind the page.
-        logs = self._run_log([])
-        self.assertEqual(logs, ["detail 12345678: api-response none"])
-
-    def test_log_one_line_per_response_then_cap(self):
-        responses = [
-            self._FakeResponse(
-                f"https://api.rightmove.co.uk/api/r{i}",
-                json.dumps({"k": i}).encode())
-            for i in range(12)
+    def test_price_history_always_empty_even_with_history_keys(self):
+        raw = dict(RM_PROP_A)
+        raw["priceHistory"] = [
+            {"date": "2026-10-01", "price": 600000},
+            {"date": "2026-11-01", "price": 550000},
         ]
-        logs = self._run_log(responses)
-        self.assertEqual(len(logs), 10)
-        self.assertTrue(all("api-response" in l for l in logs))
-        self.assertIn("api/r0", logs[0])
-        self.assertIn("api/r9", logs[9])
-        self.assertFalse(any("api/r10" in l for l in logs))
+        raw["priceChanges"] = [{"date": "2026-09-01", "price": 650000}]
+        item = normalize_property(raw)
+        self.assertEqual(item["priceHistory"], [])
+        self.assertIsNone(item["originalPrice"])
 
-    def test_log_body_too_large_unreadable_and_not_json(self):
-        logs = self._run_log([
-            self._FakeResponse("https://x.co.uk/big", b"x" * 1_000_001),
-            self._FakeResponse("https://x.co.uk/bad", None,
-                               body_error=RuntimeError("closed")),
-            self._FakeResponse("https://x.co.uk/html", b"<html/>"),
-        ])
-        self.assertEqual(len(logs), 3)
-        self.assertIn("body>1MB", logs[0])
-        self.assertIn("unreadable", logs[1])
-        self.assertIn("not-json", logs[2])
-
-    def test_log_never_raises_on_broken_response(self):
-        class _BrokenUrlResponse:
-            @property
-            def url(self):
-                raise RuntimeError("gone")
-
-            async def body(self):
-                return b"{}"
-
-        logs = self._run_log([_BrokenUrlResponse()])
-        self.assertEqual(logs, [])
-
-    def test_schema_switch_exists_default_on_boolean(self):
-        schema_path = os.path.join(
+    def test_input_schema_has_no_dead_detail_switches(self):
+        path = os.path.join(
             os.path.dirname(__file__), "..", ".actor", "input_schema.json")
-        with open(schema_path, encoding="utf-8") as fh:
-            schema = json.load(fh)
-        prop = schema["properties"]["sniffDetailResponses"]
-        self.assertEqual(prop["type"], "boolean")
-        self.assertIs(prop["default"], True)
+        with open(path, encoding="utf-8") as f:
+            schema = json.load(f)
+        props = schema["properties"]
+        self.assertNotIn("fetchDetails", props)
+        self.assertNotIn("sniffDetailResponses", props)
 
+    def test_run_browser_never_loads_detail_pages(self):
+        search_html = _search_html([RM_PROP_A, RM_PROP_B])
+        browser = _FakeListOnlyBrowser(search_html)
 
-if __name__ == "__main__":
-    unittest.main()
+        fake_api = types.ModuleType("camoufox.async_api")
+        fake_api.AsyncCamoufox = lambda **kwargs: browser
+        fake_pkg = types.ModuleType("camoufox")
+        fake_pkg.async_api = fake_api
+        sys.modules["camoufox"] = fake_pkg
+        sys.modules["camoufox.async_api"] = fake_api
+        try:
+            pushed = []
+            logs = []
+
+            async def push(item):
+                pushed.append(item)
+
+            result = asyncio.run(run_browser(
+                {
+                    "location": "London",
+                    "maxItems": 5,
+                    "pollSeconds": 90,
+                    "proxyConfiguration": {
+                        "proxyUrls": ["http://127.0.0.1:8080"],
+                    },
+                },
+                push,
+                logs.append,
+            ))
+        finally:
+            del sys.modules["camoufox"]
+            del sys.modules["camoufox.async_api"]
+
+        self.assertEqual(len(pushed), 2)
+        self.assertEqual(
+            [p["id"] for p in pushed], ["12345678", "87654321"])
+        self.assertTrue(all(p["priceHistory"] == [] for p in pushed))
+        self.assertTrue(browser.goto_urls)
+        self.assertTrue(all("find.html" in u for u in browser.goto_urls))
+        self.assertFalse(any("/properties/" in u for u in browser.goto_urls))
+        self.assertEqual(result["items"], 2)
+        self.assertEqual(result["pagesLoaded"], 1)
+        self.assertEqual(result["locationIdentifier"], "REGION^87490")
+        self.assertNotIn("detailsAttempted", result)
