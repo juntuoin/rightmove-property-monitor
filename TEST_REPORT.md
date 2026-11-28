@@ -442,3 +442,120 @@ the London 10 rows really are — the next trial's `detail <id>:
 `parse_missed` dominates, the parser is the gap; if `failed` /
 `no_next_data` dominates, the loads are the gap); any city beyond
 the 12 mapped ones (Leeds city included).
+
+## Round 5 — LOS typeahead answers XML, Leeds joins the map, detail-failure lines gain diagnosis fields (2026-11-28)
+
+Platform re-trial after round 4 (rebuild 0.0.5, commit 92a8f60),
+two runs:
+
+- London: Succeeded, 10 rows, 47 seconds — but `priceHistory`
+  0/10 again. All 10 detail outcomes were `detail_load_failed`
+  (`Page.goto: Target page, context or browser has been closed`),
+  summary `details: 10 attempted, 0 loaded, 0 with priceHistory>0,
+  0 loaded but no history on page, 0 history present but unparsed,
+  0 loaded but no __NEXT_DATA__, 10 failed to load`. And the 0.0.5
+  logs did NOT carry the per-line diagnostic format: each detail
+  line was only the outcome plus the goto error text — no
+  `(next_data=..., history_keys=[...], history_lists=...,
+  raw_entries=..., parsed=...)` fields.
+- Leeds (UNBLOCKER): Failed, exit 91, 0 rows. But the error
+  carried the find of the round: the LOS typeahead HAD answered
+  Leeds — as XML, not JSON (`<TypeaheadDTO><matches><matches>
+  <id>787</id><type>REGION</type><displayName>Leeds, West
+  Yorkshire</displayName>...`, content-type
+  `application/xhtml+xml`), and the parser raised
+  _TypeaheadFailure ("non-JSON body") on it. The warmed retry on
+  that run hit the 30-second APIRequestContext timeout.
+
+**Root causes (three, all in code, all confirmed from the trial
+logs — no guessing):**
+
+1. Typeahead parser was JSON-only. The LOS endpoint answers XML
+   when the request carries no `Accept: application/json` (the
+   resolver always sends it, but the UNBLOCKER path evidently
+   answered XML anyway) — `_parse_typeahead_body` rejected any
+   `<`-leading body outright.
+2. Plain "Leeds" was deliberately unmapped in round 4 (no
+   Leeds-city search URL had surfaced) — the XML response is the
+   first confirmed Leeds value.
+3. Diagnosis gap: `diagnose_detail_page` was only called in the
+   detail loop's success branch. The two failure branches (page
+   not real / challenge, and the `except` around `_load_real_page`)
+   logged only `detail <id>: detail_load_failed (...)` — so a
+   failed load and a loaded-but-empty page could not be compared
+   line-for-line in the log. (The `except` branch also risked
+   reusing a stale `html_text` from the previous item, since the
+   failed `goto` never assigned it — the fix never touches
+   `html_text` there.)
+
+**Fix (round 5):**
+
+- Typeahead parser accepts JSON **and** LOS TypeaheadDTO XML:
+  `_parse_typeahead_body` routes on content-type first (any
+  `*xml*`), content sniffing second (`<TypeaheadDTO` /
+  `<matches` markers, so a lying content-type still parses);
+  `_parse_typeahead_xml` (stdlib `xml.etree` only, no new
+  dependency) maps each inner `<matches>` entry carrying `<id>` +
+  `<type>` to the same `{"type", "id", "displayName"}` record the
+  JSON `matches` list carries, and `parse_typeahead_payload`
+  handles both identically. The outer `<matches>` container (no
+  `<id>` child) is skipped. Empty body / malformed XML / well-
+  formed non-TypeaheadDTO XML (e.g. an HTML error page served as
+  XHTML) keep the original named `_TypeaheadFailure` errors
+  ("empty body" / "non-JSON body" + "invalid XML" / wrong-root
+  note) — no new exception type, no silent fall-through.
+- Map 12 -> 13: Leeds `REGION^787`, sourced from the 2026-11-28
+  UNBLOCKER LOS XML response (id 787, REGION, "Leeds, West
+  Yorkshire"). Leeds City Centre `REGION^96885` is a different
+  area and stays separate — both are in the map, never merged.
+  `input_schema.json` location description lists Leeds now.
+- Detail failure branches log the same diagnostic fields:
+  `_failed_detail_diagnosis()` (same 8 keys as
+  `diagnose_detail_page`, all empty/False, outcome
+  `detail_load_failed`, `html_length` 0 — no page content was
+  ever obtained) for the `except` branch, and a real
+  `diagnose_detail_page(html_text)` with the outcome forced to
+  `detail_load_failed` for the not-real/challenge branch (its
+  HTML exists, so the fields say whether `__NEXT_DATA__` was
+  even there). All three branches log through one formatter,
+  `_format_detail_log`, so a failed line reads exactly like a
+  loaded line: `detail <id>: detail_load_failed (next_data=False,
+  history_keys=[], history_lists=0, raw_entries=0, parsed=0)` (+
+  the reason / exception after the fields).
+- Warmed LOS retry: explicit `timeout=30000` on the call
+  (`TYPEAHEAD_API_TIMEOUT_MS`, the Playwright APIRequestContext
+  default, now written down instead of implicit) and a timeout
+  there is recorded by name in the final resolution error
+  ("timed out after 30s (APIRequestContext timeout 30000ms; ...)"),
+  not a bare TimeoutError.
+
+**Tests:** 117/117 local (`/tmp/rm-venv`, recreated — the old
+venv was gone after /tmp cleanup; apify + requests reinstalled)
+— 104 carried over + 13 new (11 in `TestTypeaheadXmlRound5`, 2 in
+`TestDetailFailureDiagnosisRound5`). `npx -y apify-cli
+validate-schema`: input valid, output valid. New coverage: the
+real LOS XML fragment parses to `REGION^787`; XML parses when
+content-type lies (claims JSON); outer `<matches>` container
+skipped; malformed XML and wrong-root XML keep the named
+_TypeaheadFailure; empty body keeps the "empty body" error;
+JSON path unchanged; Leeds resolves from the map with zero
+network use; Leeds vs Leeds City Centre are different areas; an
+unmapped city resolves via LOS XML through the full resolver; a
+warmed-retry TimeoutError surfaces as "timed out after 30s" naming
+the warmed path, with the explicit 30000ms on that call;
+`_failed_detail_diagnosis` has exactly the same keys as a loaded
+diagnosis; failed and loaded detail lines share one format.
+Updated tests: map count 12 -> 13; "Leeds" no longer in the
+unmapped lists (unknown-city typeahead now exercises "York");
+`_FakeAPIRequest.get` accepts the `timeout` kwarg and sequence
+entries may be exceptions (models the warmed-retry timeout).
+
+**Push: this commit — HEAD verified with `git ls-remote` after
+push (hash recorded in the follow-up TEST_REPORT note below).**
+
+**NOT verified (platform trial must confirm):** whether the
+detail loads survive at all on the next trial (the 0.0.5
+TargetClosedError deaths are a browser/context-level problem the
+round-5 logging only diagnoses, it does not fix); whether the
+UNBLOCKER group resolves an unmapped city end-to-end now that
+XML parses; any city beyond the 13 mapped ones.

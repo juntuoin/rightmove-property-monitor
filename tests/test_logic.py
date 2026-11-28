@@ -18,8 +18,11 @@ from src.main import (  # noqa: E402
     DETAIL_OUTCOME_OK,
     DETAIL_OUTCOME_PARSE_MISSED,
     KNOWN_LOCATION_IDENTIFIERS,
+    TYPEAHEAD_API_TIMEOUT_MS,
     _camoufox_launch_kwargs,
     _challenge_present,
+    _failed_detail_diagnosis,
+    _format_detail_log,
     _is_real_page,
     _is_unblocker_proxy,
     _normalize_typeahead_query,
@@ -598,7 +601,11 @@ class _FakeAPIRequest:
     (a per-URL entry wins, falling back to ``response``).
     ``sequence`` answers per URL from a list, in order — one entry
     per call (a list entry wins over ``by_url`` / ``response``);
-    used to model "first call 403, warmed retry 200".
+    used to model "first call 403, warmed retry 200". A sequence
+    entry that is an exception instance is raised instead of
+    returned (round 5: models the warmed retry timing out).
+    ``timeouts`` records the ``timeout`` kwarg of every call, in
+    order, so tests can assert the warmed retry's explicit 30s.
     """
 
     def __init__(self, response=None, by_url=None, exc=None, sequence=None):
@@ -607,14 +614,19 @@ class _FakeAPIRequest:
         self.sequence = {url: list(v) for url, v in (sequence or {}).items()}
         self.exc = exc
         self.calls = []
+        self.timeouts = []
 
-    async def get(self, url, headers=None):
+    async def get(self, url, headers=None, timeout=None):
         self.calls.append((url, headers or {}))
+        self.timeouts.append(timeout)
         if self.exc is not None:
             raise self.exc
         queued = self.sequence.get(url)
         if queued:
-            return queued.pop(0)
+            entry = queued.pop(0)
+            if isinstance(entry, BaseException):
+                raise entry
+            return entry
         return self.by_url.get(url, self.response)
 
 
@@ -802,9 +814,9 @@ class TestKnownLocationIdentifiers(unittest.TestCase):
     def test_map_lookup_unknown_city_is_none(self):
         # Round 4: Manchester and Edinburgh ARE mapped now, so the
         # unknown examples move to cities with no confirmed value:
-        # plain "Leeds" (only "Leeds City Centre" is confirmed) plus
-        # York and Sheffield.
-        self.assertIsNone(lookup_known_location_identifier("Leeds"))
+        # York and Sheffield. (Round 5: plain "Leeds" IS mapped
+        # now — REGION^787 from the LOS XML response — so it no
+        # longer belongs in this list.)
         self.assertIsNone(lookup_known_location_identifier("York"))
         self.assertIsNone(lookup_known_location_identifier("Sheffield"))
         self.assertIsNone(lookup_known_location_identifier(""))
@@ -844,14 +856,14 @@ class TestKnownLocationIdentifiers(unittest.TestCase):
             "REGION^904")
 
     def test_unknown_city_still_goes_to_typeahead(self):
-        # "Leeds" is deliberately NOT in the map (round 4: only
-        # "Leeds City Centre" has a confirmed identifier), so it
-        # still exercises the typeahead path.
+        # "York" is deliberately NOT in the map, so it still
+        # exercises the typeahead path. (Round 5: this used to
+        # exercise "Leeds" — Leeds is mapped now, REGION^787.)
         page = _FakePage(api_request=_FakeAPIRequest(
             response=_FakeAPIResponse(200, json.dumps({"matches": [
                 {"type": "REGION", "id": 123,
-                 "displayName": "Leeds, West Yorkshire"}]}))))
-        self.assertEqual(self._resolve(page, location="Leeds"), "REGION^123")
+                 "displayName": "York, North Yorkshire"}]}))))
+        self.assertEqual(self._resolve(page, location="York"), "REGION^123")
 
     def test_empty_location_and_no_identifier_raises(self):
         page = _FakePage(api_request=None)
@@ -947,8 +959,9 @@ class TestKnownLocationIdentifiersRound4(unittest.TestCase):
     value here is guessed.
     """
 
-    def test_map_has_twelve_entries_all_region_digits_format(self):
-        self.assertEqual(len(KNOWN_LOCATION_IDENTIFIERS), 12)
+    def test_map_has_thirteen_entries_all_region_digits_format(self):
+        # Round 4: 12 entries; round 5 adds Leeds (REGION^787) -> 13.
+        self.assertEqual(len(KNOWN_LOCATION_IDENTIFIERS), 13)
         for key, value in KNOWN_LOCATION_IDENTIFIERS.items():
             with self.subTest(city=key):
                 # Same format as the three round-3 entries:
@@ -974,11 +987,11 @@ class TestKnownLocationIdentifiersRound4(unittest.TestCase):
                 self.assertEqual(
                     lookup_known_location_identifier(city), identifier)
 
-    def test_plain_leeds_and_edinburgh_city_of_not_mapped(self):
-        # Deliberately NOT added in round 4: no Leeds-city search
-        # URL surfaced (only Leeds City Centre), and REGION^61464
-        # is the "Edinburgh, City Of" council area, not the city.
-        self.assertIsNone(lookup_known_location_identifier("Leeds"))
+    def test_edinburgh_city_of_not_mapped(self):
+        # Deliberately NOT added in round 4: REGION^61464 is the
+        # "Edinburgh, City Of" council area, not the city.
+        # (Round 5: plain "Leeds" IS mapped now — REGION^787 from
+        # the LOS XML response — so it no longer belongs here.)
         self.assertIsNone(
             lookup_known_location_identifier("Edinburgh, City Of"))
 
@@ -994,6 +1007,235 @@ class TestKnownLocationIdentifiersRound4(unittest.TestCase):
         self.assertEqual(resolved, "REGION^904")
         self.assertEqual(page.context.request.calls, [])
         self.assertEqual(page.goto_calls, [])
+
+
+LEEDS_TYPEAHEAD_XML = (
+    "<TypeaheadDTO><matches><matches><id>787</id><type>REGION</type>"
+    "<displayName>Leeds, West Yorkshire</displayName>"
+    "<county>West Yorkshire</county><country>England</country>"
+    "</matches></matches></TypeaheadDTO>"
+)
+
+
+class TestTypeaheadXmlRound5(unittest.TestCase):
+    """Round 5: LOS typeahead answers XML as well as JSON, Leeds
+    joins the map, warmed-retry timeout is named.
+
+    The 2026-11-28 Leeds run (UNBLOCKER, build 0.0.5) got its LOS
+    typeahead answer back as XML — content-type
+    ``application/xhtml+xml``, body ``<TypeaheadDTO><matches>...``
+    — and the old parser raised _TypeaheadFailure ("non-JSON body")
+    on it. The parser now accepts both shapes, and that same
+    response confirmed plain Leeds as REGION^787.
+    """
+
+    def test_parse_body_los_xml_returns_suggestions(self):
+        # The real 2026-11-28 UNBLOCKER response fragment (only the
+        # Leeds entry; the live body carried further matches).
+        parsed = _parse_typeahead_body(
+            LEEDS_TYPEAHEAD_XML, source="probe", status=200,
+            content_type="application/xhtml+xml")
+        self.assertEqual(parsed, [{
+            "locationIdentifier": "REGION^787",
+            "displayName": "Leeds, West Yorkshire",
+        }])
+
+    def test_parse_body_xml_when_content_type_lies(self):
+        # Content sniffing is the fallback: content-type claims
+        # JSON, the body is TypeaheadDTO XML — still parsed as XML.
+        parsed = _parse_typeahead_body(
+            LEEDS_TYPEAHEAD_XML, source="probe", status=200,
+            content_type="application/json")
+        self.assertEqual(
+            parsed[0]["locationIdentifier"], "REGION^787")
+
+    def test_parse_body_xml_skips_outer_container(self):
+        # Only inner <matches> entries carrying <id> + <type>
+        # become suggestions; the outer container has neither.
+        parsed = _parse_typeahead_body(
+            "<TypeaheadDTO><matches>"
+            "<matches><id>1</id><type>REGION</type>"
+            "<displayName>One</displayName></matches>"
+            "<matches><id>2</id><type>REGION</type>"
+            "<displayName>Two</displayName></matches>"
+            "</matches></TypeaheadDTO>",
+            source="probe", status=200,
+            content_type="application/xhtml+xml")
+        self.assertEqual(
+            [p["locationIdentifier"] for p in parsed],
+            ["REGION^1", "REGION^2"])
+
+    def test_parse_body_bad_xml_raises_named_failure(self):
+        # Malformed XML keeps the original named error shape:
+        # _TypeaheadFailure (not a raw ParseError), naming the
+        # non-JSON body and the XML error.
+        with self.assertRaises(_TypeaheadFailure) as ctx:
+            _parse_typeahead_body(
+                "<TypeaheadDTO><matches><unclosed>",
+                source="probe", status=200,
+                content_type="application/xhtml+xml")
+        self.assertIn("non-JSON", str(ctx.exception))
+        self.assertIn("invalid XML", str(ctx.exception))
+
+    def test_parse_body_xml_wrong_root_raises_named_failure(self):
+        # Well-formed XML that is NOT a TypeaheadDTO (an HTML error
+        # page served as XHTML) is still the old "non-JSON" failure.
+        with self.assertRaises(_TypeaheadFailure) as ctx:
+            _parse_typeahead_body(
+                "<html><title>403 Forbidden</title></html>",
+                source="probe", status=200,
+                content_type="application/xhtml+xml")
+        self.assertIn("non-JSON", str(ctx.exception))
+
+    def test_parse_body_empty_still_named_empty_body_error(self):
+        # Empty body keeps the original named error even when the
+        # content-type claims XML.
+        with self.assertRaises(_TypeaheadFailure) as ctx:
+            _parse_typeahead_body(
+                "", source="probe", status=200,
+                content_type="application/xhtml+xml")
+        self.assertIn("empty body", str(ctx.exception))
+
+    def test_parse_body_json_still_works(self):
+        # The JSON path is unchanged by the XML support.
+        parsed = _parse_typeahead_body(
+            json.dumps({"matches": [{"type": "REGION", "id": 87490,
+                                     "displayName": "London"}]}),
+            source="probe", status=200, content_type="application/json")
+        self.assertEqual(parsed[0]["locationIdentifier"], "REGION^87490")
+
+    def test_leeds_resolves_from_map_no_network(self):
+        # The city the 2026-11-28 UNBLOCKER trial failed on now
+        # resolves from the map: any network use raises.
+        page = _FakePage(
+            api_request=_FakeAPIRequest(exc=RuntimeError("must not be called")),
+            evaluate_exc=RuntimeError("must not be called"),
+        )
+        resolved = asyncio.run(resolve_location_identifier(
+            page, "Leeds", None))
+        self.assertEqual(resolved, "REGION^787")
+        self.assertEqual(page.context.request.calls, [])
+        self.assertEqual(page.goto_calls, [])
+
+    def test_leeds_and_leeds_city_centre_are_different_areas(self):
+        # Both stay in the map, never merged: Leeds REGION^787
+        # (LOS XML, round 5) vs Leeds City Centre REGION^96885
+        # (search URL, round 4).
+        self.assertEqual(
+            lookup_known_location_identifier("Leeds"), "REGION^787")
+        self.assertEqual(
+            lookup_known_location_identifier("Leeds City Centre"),
+            "REGION^96885")
+        self.assertNotEqual(
+            lookup_known_location_identifier("Leeds"),
+            lookup_known_location_identifier("Leeds City Centre"))
+
+    def test_unmapped_city_resolves_via_los_xml_typeahead(self):
+        # Full resolver path with an XML answer: "York" is unmapped,
+        # the LOS endpoint returns TypeaheadDTO XML (fixture id —
+        # only the plumbing is under test here, not York's real id).
+        page = _FakePage(api_request=_FakeAPIRequest(by_url={
+            "https://los.rightmove.co.uk/typeahead"
+            "?query=York&limit=10&exclude=STREET": _FakeAPIResponse(
+                200,
+                "<TypeaheadDTO><matches><matches><id>999</id>"
+                "<type>REGION</type>"
+                "<displayName>York, North Yorkshire</displayName>"
+                "</matches></matches></TypeaheadDTO>",
+                {"content-type": "application/xhtml+xml"}),
+        }))
+        resolved = asyncio.run(resolve_location_identifier(
+            page, "York", None))
+        self.assertEqual(resolved, "REGION^999")
+
+    def test_warmed_retry_timeout_named_in_failure(self):
+        # Round 5: the 2026-11-28 Leeds UNBLOCKER trial's warmed
+        # retry hit the 30s APIRequestContext timeout. The final
+        # error must name it as a 30s timeout on the warmed path,
+        # not a bare TimeoutError — and the call must carry the
+        # explicit 30000ms timeout.
+        page = _FakePage(
+            api_request=_FakeAPIRequest(sequence={
+                LOS_TYPEAHEAD_URL: [
+                    _FakeAPIResponse(403, "<html>Forbidden</html>"),
+                    TimeoutError("Timeout 30000ms exceeded"),
+                ],
+                LEGACY_TYPEAHEAD_URL: [
+                    _FakeAPIResponse(403, "<html>Forbidden</html>"),
+                ],
+            }),
+            evaluate_payload={"status": 200,
+                              "text": "<!DOCTYPE html><html></html>"},
+        )
+        with self.assertRaises(ValueError) as ctx:
+            asyncio.run(resolve_location_identifier(
+                page, "London Bridge", None))
+        msg = str(ctx.exception)
+        self.assertIn("warmed API request", msg)
+        self.assertIn("timed out after 30s", msg)
+        self.assertIn("30000ms", msg)
+        # The warmed retry is the second LOS call; only it carries
+        # the explicit timeout (paths 1-2 rely on the default).
+        los_calls = [
+            (url, timeout)
+            for (url, _headers), timeout in zip(
+                page.context.request.calls, page.context.request.timeouts)
+            if url == LOS_TYPEAHEAD_URL
+        ]
+        self.assertEqual(len(los_calls), 2)
+        self.assertEqual(los_calls[1][1], TYPEAHEAD_API_TIMEOUT_MS)
+        self.assertEqual(TYPEAHEAD_API_TIMEOUT_MS, 30000)
+
+
+class TestDetailFailureDiagnosisRound5(unittest.TestCase):
+    """Round 5: failed detail loads log the same diagnostic fields.
+
+    The build 0.0.5 London re-trial (2026-11-28) had 10/10 detail
+    loads fail at ``page.goto`` (TargetClosedError) and the log
+    lines carried no diagnostic fields — the failure branches
+    never called ``diagnose_detail_page``. A failed load must now
+    log the same ``(next_data=..., history_keys=[...],
+    history_lists=..., raw_entries=..., parsed=...)`` fields as a
+    loaded page, so the two cases compare line-for-line.
+    """
+
+    def test_failed_diagnosis_has_same_keys_as_loaded_diagnosis(self):
+        failed = _failed_detail_diagnosis()
+        _detail, loaded = parse_detail_html_with_diagnosis(
+            "<html><body>no next data</body></html>")
+        self.assertEqual(set(failed.keys()), set(loaded.keys()))
+        self.assertEqual(failed["outcome"], DETAIL_OUTCOME_LOAD_FAILED)
+        self.assertFalse(failed["next_data_present"])
+        self.assertEqual(failed["history_key_hits"], [])
+        self.assertEqual(failed["history_lists_found"], 0)
+        self.assertEqual(failed["history_entries_raw"], 0)
+        self.assertEqual(failed["history_parsed"], 0)
+        self.assertEqual(failed["html_length"], 0)
+
+    def test_format_detail_log_same_shape_for_failed_and_loaded(self):
+        _detail, loaded = parse_detail_html_with_diagnosis(
+            "<html><body>no next data</body></html>")
+        loaded_line = _format_detail_log(
+            "12345678", loaded["outcome"], loaded)
+        failed_line = _format_detail_log(
+            "12345678", DETAIL_OUTCOME_LOAD_FAILED,
+            _failed_detail_diagnosis())
+        for line in (loaded_line, failed_line):
+            self.assertIn("(next_data=", line)
+            self.assertIn("history_keys=", line)
+            self.assertIn("history_lists=", line)
+            self.assertIn("raw_entries=", line)
+            self.assertIn("parsed=", line)
+        self.assertEqual(
+            failed_line,
+            "detail 12345678: detail_load_failed "
+            "(next_data=False, history_keys=[], history_lists=0, "
+            "raw_entries=0, parsed=0)")
+        self.assertEqual(
+            loaded_line,
+            "detail 12345678: detail_no_next_data "
+            "(next_data=False, history_keys=[], history_lists=0, "
+            "raw_entries=0, parsed=0)")
 
 
 class TestDetailDiagnosis(unittest.TestCase):

@@ -15,7 +15,7 @@
       "type": "boolean"
     },
     "location": {
-      "description": "Area to watch, e.g. 'London', 'Manchester', 'Edinburgh'. London, Bristol, Camden Town, Manchester, Manchester City Centre, Birmingham, Edinburgh, Glasgow, Glasgow City Centre, Leeds City Centre, Liverpool and Liverpool City Centre resolve from a built-in map with no network call (London -> REGION^87490); other areas resolve via the site's typeahead, which the residential proxy currently blocks (HTTP 403) — for an unmapped area, pass a locationIdentifier directly or re-run with apifyProxyGroups UNBLOCKER. You can also paste a locationIdentifier directly here (e.g. 'REGION^87490' — find it in a Rightmove search URL in your browser). Ignored when Location identifier below is set. Optional when Location identifier is set — give one of the two.",
+      "description": "Area to watch, e.g. 'London', 'Manchester', 'Edinburgh'. London, Bristol, Camden Town, Manchester, Manchester City Centre, Birmingham, Edinburgh, Glasgow, Glasgow City Centre, Leeds, Leeds City Centre, Liverpool and Liverpool City Centre resolve from a built-in map with no network call (London -> REGION^87490); other areas resolve via the site's typeahead, which the residential proxy currently blocks (HTTP 403) — for an unmapped area, pass a locationIdentifier directly or re-run with apifyProxyGroups UNBLOCKER. You can also paste a locationIdentifier directly here (e.g. 'REGION^87490' — find it in a Rightmove search URL in your browser). Ignored when Location identifier below is set. Optional when Location identifier is set — give one of the two.",
       "editor": "textfield",
       "title": "Location (area name or locationIdentifier)",
       "type": "string"

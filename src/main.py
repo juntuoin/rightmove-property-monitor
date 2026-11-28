@@ -134,6 +134,28 @@ What is NOT verified yet (platform trial must confirm)
   priceHistory-like list anywhere in the detail ``__NEXT_DATA__``
   is used (only lists that normalise to at least one priced entry
   count, so unrelated arrays cannot false-positive).
+  Round 5 (2026-11-28): the build 0.0.5 London re-trial came back
+  with priceHistory empty on all 10 rows again — every detail load
+  failed with ``Page.goto: Target page, context or browser has
+  been closed`` — and the logs STILL could not be compared
+  line-for-line, because the load-failed branches never called
+  ``diagnose_detail_page``: they logged only the outcome plus the
+  goto error, without the ``(next_data=..., history_keys=[...],
+  ...)`` fields the loaded branch logs. Round 5 logs the same
+  diagnostic fields on the failure branches too (a failed load
+  now records next_data=False, empty history fields, parsed=0).
+  The same re-trial's Leeds run (UNBLOCKER) proved the LOS
+  typeahead answers XML, not JSON, when the request carries no
+  ``Accept: application/json`` — its response was
+  ``application/xhtml+xml`` with a ``<TypeaheadDTO>`` body — so
+  the typeahead parser now accepts both JSON and XML (content-type
+  first, content sniffing as fallback). That response also
+  confirmed plain Leeds as REGION^787, which joins the built-in
+  map (13 areas); Leeds City Centre REGION^96885 is a different
+  area and stays separate. The warmed LOS retry on that run hit
+  the 30-second APIRequestContext timeout; the timeout is now an
+  explicit 30000ms on that call and is named as such in the final
+  resolution error instead of surfacing as a bare TimeoutError.
 
 Scope note: this Actor covers property FOR SALE only (channel BUY).
 Rentals are a different search (different URL, weekly prices) and are
@@ -150,6 +172,7 @@ import os
 import re
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from urllib.parse import quote, urlencode, urlparse
 
@@ -165,7 +188,14 @@ SEARCH_PATH = "/property-for-sale/find.html"
 # (``?query=<name>&limit=10&exclude=STREET``), answering JSON shaped
 # ``{"matches": [{"type": "REGION", "id": 87490, "displayName": ...}]}``
 # — ``locationIdentifier`` is ``f"{type}^{id}"``. It needs
-# ``Accept: application/json``; without it the endpoint answers XML.
+# ``Accept: application/json``; without it the endpoint answers XML
+# (``<TypeaheadDTO><matches><matches><id>787</id><type>REGION</type>
+# <displayName>Leeds, West Yorkshire</displayName>...``, content-type
+# ``application/xhtml+xml`` — observed on the 2026-11-28 UNBLOCKER
+# trial). Round 5 parses both: ``_parse_typeahead_body`` routes on
+# content-type first, content sniffing second, and the XML entries
+# map to the same ``{"type", "id", "displayName"}`` records as the
+# JSON ``matches`` list.
 # The old ``www.../typeahead/uknostreet/<query>.json`` path is kept
 # only as a fallback: on the 2026-11-28 platform trial it answered
 # HTTP 2xx with a non-JSON (empty) body, which crashed the run — see
@@ -184,6 +214,12 @@ BROWSER_UA = (
 )
 
 NOTIFICATION_TIMEOUT_S = 30
+# Playwright APIRequestContext default timeout (ms). Made explicit
+# on the warmed LOS retry (round 5): the 2026-11-28 Leeds UNBLOCKER
+# trial's warmed retry hit exactly this 30s limit, and the old code
+# surfaced it only as a bare TimeoutError — the failure message now
+# names it as a 30s timeout.
+TYPEAHEAD_API_TIMEOUT_MS = 30000
 TELEGRAM_MAX_CHARS = 4096
 SLACK_MAX_CHARS = 40000
 NOTIFICATION_CHUNK_DELAY_S = 1.0
@@ -224,12 +260,12 @@ RESULT_COUNT_KEYS = (
 LOCATION_IDENTIFIER_RE = re.compile(r"^[A-Z]+\^[A-Za-z0-9\-]+$")
 
 # Built-in area name -> locationIdentifier map (round 3, 2026-11-28;
-# expanded to 12 areas in round 4, same rule). These resolve with NO
-# network call, so they work even when the typeahead endpoints 403
-# (both LOS and legacy did so on the GB residential proxy in the
-# 2026-11-28 re-trials). ONLY identifiers confirmed from a real
-# measurement go here — do NOT add a city by guessing its REGION
-# number:
+# expanded to 12 areas in round 4, to 13 in round 5, same rule).
+# These resolve with NO network call, so they work even when the
+# typeahead endpoints 403 (both LOS and legacy did so on the GB
+# residential proxy in the 2026-11-28 re-trials). ONLY identifiers
+# confirmed from a real measurement go here — do NOT add a city by
+# guessing its REGION number:
 # * London REGION^87490 — ReefAPI live measurement 2026-08-27, and
 #   the Browser Use Rightmove skill field test 2026-10-23.
 # * Bristol REGION^219, Camden Town REGION^85262 — same skill field
@@ -258,8 +294,15 @@ LOCATION_IDENTIFIER_RE = re.compile(r"^[A-Z]+\^[A-Za-z0-9\-]+$")
 #     REGION^813 ("Warehouses for sale in Liverpool"), Liverpool
 #     City Centre REGION^94022 ("Commercial properties for sale in
 #     Liverpool City Centre").
-#   Deliberately NOT added: plain "Leeds" (no Leeds-city search URL
-#   surfaced, only Leeds City Centre) and "Edinburgh, City Of"
+#   - Round 5 (2026-11-28): plain "Leeds" REGION^787 — the Leeds
+#     UNBLOCKER trial's LOS typeahead response came back as XML
+#     (content-type application/xhtml+xml):
+#     <TypeaheadDTO><matches><matches><id>787</id><type>REGION</type>
+#     <displayName>Leeds, West Yorkshire</displayName>... so the
+#     city value is confirmed from a real LOS response, not a search
+#     URL. Leeds (REGION^787) and Leeds City Centre (REGION^96885)
+#     are DIFFERENT areas — both stay in the map, never merged.
+#   Deliberately NOT added: "Edinburgh, City Of"
 #   (REGION^61464 — that is the council-area region, a different
 #   area from the city page's REGION^475). Keys are the normalised
 #   query (see _normalize_typeahead_query, lower-cased).
@@ -273,6 +316,7 @@ KNOWN_LOCATION_IDENTIFIERS = {
     "edinburgh": "REGION^475",
     "glasgow": "REGION^550",
     "glasgow city centre": "REGION^93616",
+    "leeds": "REGION^787",
     "leeds city centre": "REGION^96885",
     "liverpool": "REGION^813",
     "liverpool city centre": "REGION^94022",
@@ -949,6 +993,80 @@ class _TypeaheadFailure(Exception):
     """
 
 
+def _local_tag(tag: str) -> str:
+    """Element tag without any XML namespace prefix."""
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def _parse_typeahead_xml(body: str, *, source: str, status, content_type) -> list[dict]:
+    """LOS TypeaheadDTO XML -> suggestion list (same shape as JSON).
+
+    The LOS endpoint answers XML when the request carries no
+    ``Accept: application/json`` — observed 2026-11-28 on the Leeds
+    UNBLOCKER trial (content-type ``application/xhtml+xml``)::
+
+        <TypeaheadDTO><matches><matches><id>787</id><type>REGION</type>
+        <displayName>Leeds, West Yorkshire</displayName>...
+
+    Each inner ``<matches>`` (or ``<match>``) entry carrying
+    ``<id>`` + ``<type>`` maps to the same ``{"type", "id",
+    "displayName"}`` record the JSON ``matches`` list carries, so
+    ``parse_typeahead_payload`` handles both shapes identically.
+    The outer ``<matches>`` container has no ``<id>`` child and is
+    skipped. Raises _TypeaheadFailure (never a raw ParseError) on
+    malformed XML, or on well-formed XML whose root is not a
+    TypeaheadDTO — an HTML error page, for example, stays the old
+    "non-JSON body" failure.
+    """
+    snippet = body.strip()[:120].replace("\n", " ")
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as exc:
+        raise _TypeaheadFailure(
+            f"{source}: HTTP {status} returned a non-JSON body "
+            f"(content-type: {content_type or 'unknown'}): invalid XML "
+            f"({exc}); body starts: {snippet!r}"
+        ) from exc
+    if _local_tag(root.tag) != "TypeaheadDTO":
+        raise _TypeaheadFailure(
+            f"{source}: HTTP {status} returned a non-JSON body "
+            f"(content-type: {content_type or 'unknown'}): XML parsed "
+            f"but root is <{_local_tag(root.tag)}>, not <TypeaheadDTO>; "
+            f"body starts: {snippet!r}"
+        )
+    records: list[dict] = []
+    for element in root.iter():
+        if _local_tag(element.tag) not in ("matches", "match"):
+            continue
+        children = {
+            _local_tag(child.tag): (child.text or "").strip()
+            for child in element
+        }
+        if not children.get("id") or not children.get("type"):
+            continue  # the outer <matches> container, not an entry
+        records.append({
+            "type": children["type"],
+            "id": children["id"],
+            "displayName": children.get("displayName") or "",
+        })
+    return parse_typeahead_payload({"matches": records})
+
+
+def _looks_like_typeahead_xml(body: str, content_type) -> bool:
+    """True when a typeahead body should be parsed as TypeaheadDTO XML.
+
+    Content-type first (``application/xhtml+xml`` or any ``*xml*``),
+    content sniffing second — the LOS endpoint's XML carries the
+    ``<TypeaheadDTO`` / ``<matches`` markers even when the
+    content-type lies and claims JSON. A plain HTML error page has
+    neither marker and stays on the JSON path (where it fails as
+    before with the "non-JSON body" error).
+    """
+    if content_type and "xml" in str(content_type).lower():
+        return True
+    return "<TypeaheadDTO" in body or "<matches" in body
+
+
 def _parse_typeahead_body(body, *, source: str, status, content_type) -> list[dict]:
     """Validate a typeahead response body, then parse it.
 
@@ -958,6 +1076,7 @@ def _parse_typeahead_body(body, *, source: str, status, content_type) -> list[di
     instead of ``JSONDecodeError: Expecting value: line 1 column 1``.
     Returns the suggestion list (possibly empty — a valid but empty
     result is the caller's "no match" case, not a failure).
+    JSON and LOS TypeaheadDTO XML are both accepted (round 5).
     """
     snippet = ""
     if isinstance(body, str):
@@ -967,6 +1086,9 @@ def _parse_typeahead_body(body, *, source: str, status, content_type) -> list[di
             f"{source}: HTTP {status} returned an empty body "
             f"(content-type: {content_type or 'unknown'}) — no JSON to parse"
         )
+    if _looks_like_typeahead_xml(body, content_type):
+        return _parse_typeahead_xml(
+            body, source=source, status=status, content_type=content_type)
     if body.lstrip().startswith("<"):
         raise _TypeaheadFailure(
             f"{source}: HTTP {status} returned a non-JSON body "
@@ -1021,11 +1143,11 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
     ``locationIdentifier`` input wins when given (the escape hatch
     when typeahead fails). A ``location`` that already looks like an
     identifier (``REGION^87490``) is used as-is. A ``location`` in
-    the built-in map (12 areas — London, Bristol, Camden Town,
+    the built-in map (13 areas — London, Bristol, Camden Town,
     Manchester, Manchester City Centre, Birmingham, Edinburgh,
-    Glasgow, Glasgow City Centre, Leeds City Centre, Liverpool,
-    Liverpool City Centre; each confirmed from a real measurement
-    or a real Rightmove search URL, see
+    Glasgow, Glasgow City Centre, Leeds, Leeds City Centre,
+    Liverpool, Liverpool City Centre; each confirmed from a real
+    measurement or a real Rightmove search URL, see
     ``KNOWN_LOCATION_IDENTIFIERS``) resolves with no network
     call at all. Otherwise the Rightmove typeahead endpoint is
     queried in up to four ways, in order — a failure on one path
@@ -1181,13 +1303,22 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
     # homepage, so this re-uses the warmed session; no second
     # navigation. Only runs when an APIRequestContext exists —
     # without one there is nothing to retry through.
+    # Round 5: the call carries an explicit 30s timeout (the
+    # Playwright APIRequestContext default, now written down
+    # instead of implicit) — the 2026-11-28 Leeds UNBLOCKER trial's
+    # warmed retry hit exactly this limit, and a timeout here is
+    # recorded by name ("timed out after 30s") instead of
+    # surfacing as a bare TimeoutError in the final error.
     if api_request is not None:
         source = (
             "warmed API request (los.rightmove.co.uk typeahead, "
             "after homepage visit)"
         )
         try:
-            response = await api_request.get(los_url, headers=api_headers)
+            response = await api_request.get(
+                los_url, headers=api_headers,
+                timeout=TYPEAHEAD_API_TIMEOUT_MS,
+            )
             if not response.ok:
                 errors.append(f"{source}: typeahead HTTP {response.status}")
             else:
@@ -1204,7 +1335,17 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
         except _TypeaheadFailure as exc:
             errors.append(str(exc))
         except Exception as exc:  # noqa: BLE001 - reported in the final error
-            errors.append(f"{source}: {type(exc).__name__}: {exc}")
+            if ("timeout" in type(exc).__name__.lower()
+                    or "timeout" in str(exc).lower()):
+                errors.append(
+                    f"{source}: timed out after "
+                    f"{TYPEAHEAD_API_TIMEOUT_MS // 1000}s "
+                    f"(APIRequestContext timeout "
+                    f"{TYPEAHEAD_API_TIMEOUT_MS}ms; "
+                    f"{type(exc).__name__}: {exc})"
+                )
+            else:
+                errors.append(f"{source}: {type(exc).__name__}: {exc}")
 
     hint = (
         "Built-in identifiers cover London (REGION^87490), Bristol "
@@ -1212,9 +1353,10 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
         "(REGION^904), Manchester City Centre (REGION^94019), "
         "Birmingham (REGION^162), Edinburgh (REGION^475), Glasgow "
         "(REGION^550), Glasgow City Centre (REGION^93616), Leeds "
-        "City Centre (REGION^96885), Liverpool (REGION^813) and "
-        "Liverpool City Centre (REGION^94022) — those never need "
-        "typeahead. Otherwise pass locationIdentifier directly, e.g. "
+        "(REGION^787), Leeds City Centre (REGION^96885), Liverpool "
+        "(REGION^813) and Liverpool City Centre (REGION^94022) — "
+        "those never need typeahead. Otherwise pass "
+        "locationIdentifier directly, e.g. "
         "'REGION^87490' for London "
         "(find it in a Rightmove search URL in your browser), or "
         "re-run with apifyProxyGroups UNBLOCKER (the residential "
@@ -1479,6 +1621,54 @@ def diagnose_detail_page(html_text: str) -> dict:
     else:
         diagnosis["outcome"] = DETAIL_OUTCOME_NO_HISTORY
     return diagnosis
+
+
+def _failed_detail_diagnosis(html_length: int = 0) -> dict:
+    """Diagnosis shape for a detail page that never loaded.
+
+    Same keys as ``diagnose_detail_page`` returns, all empty/False,
+    outcome ``detail_load_failed`` — so a failed load logs the same
+    ``(next_data=..., history_keys=[...], ...)`` fields as a loaded
+    page and the two cases compare line-for-line in the trial log.
+    Round 5: the build 0.0.5 London re-trial (2026-11-28) had 10/10
+    detail loads fail at ``page.goto`` (TargetClosedError) and the
+    log lines carried no diagnostic fields at all, because the
+    failure branches never called ``diagnose_detail_page`` — only
+    the outcome plus the goto error. ``html_length`` is 0 here: no
+    page content was ever obtained (the goto raised before any
+    content existed), so a stale length from an earlier item must
+    never leak in.
+    """
+    return {
+        "next_data_present": False,
+        "html_length": html_length,
+        "property_node_found": False,
+        "history_key_hits": [],
+        "history_lists_found": 0,
+        "history_entries_raw": 0,
+        "history_parsed": 0,
+        "outcome": DETAIL_OUTCOME_LOAD_FAILED,
+    }
+
+
+def _format_detail_log(item_id, outcome: str, diagnosis: dict) -> str:
+    """One detail line, identical shape for every outcome.
+
+    Loaded and failed loads log the same
+    ``(next_data=..., history_keys=[...], history_lists=...,
+    raw_entries=..., parsed=...)`` fields — the trial log can tell
+    "failed to load" from "loaded but no history on page" at a
+    glance, instead of comparing a full diagnostic line against a
+    bare outcome line.
+    """
+    return (
+        f"detail {item_id}: {outcome} "
+        f"(next_data={diagnosis['next_data_present']}, "
+        f"history_keys={diagnosis['history_key_hits']}, "
+        f"history_lists={diagnosis['history_lists_found']}, "
+        f"raw_entries={diagnosis['history_entries_raw']}, "
+        f"parsed={diagnosis['history_parsed']})"
+    )
 
 
 def parse_detail_html_with_diagnosis(html_text: str) -> tuple[dict, dict]:
@@ -1905,23 +2095,34 @@ async def run_browser(actor_input: dict, push, log) -> dict:
                                 detail_counts["parse_missed"] += 1
                             else:  # detail_no_next_data
                                 detail_counts["no_next_data"] += 1
-                            log(
-                                f"detail {item['id']}: {outcome} "
-                                f"(next_data={diagnosis['next_data_present']}, "
-                                f"history_keys={diagnosis['history_key_hits']}, "
-                                f"history_lists={diagnosis['history_lists_found']}, "
-                                f"raw_entries={diagnosis['history_entries_raw']}, "
-                                f"parsed={diagnosis['history_parsed']})"
-                            )
+                            log(_format_detail_log(
+                                item["id"], outcome, diagnosis))
                         else:
                             detail_counts["failed"] += 1
-                            log(
-                                f"detail {item['id']}: {DETAIL_OUTCOME_LOAD_FAILED} "
-                                f"(page not real or challenge, keeping list data)"
-                            )
+                            # Round 5: a non-real / challenge page is
+                            # still diagnosed (its HTML exists — the
+                            # fields say whether __NEXT_DATA__ was
+                            # even there), with the outcome forced to
+                            # load_failed, so this line has the same
+                            # fields as a loaded page's line.
+                            diagnosis = diagnose_detail_page(html_text)
+                            diagnosis["outcome"] = DETAIL_OUTCOME_LOAD_FAILED
+                            log(_format_detail_log(
+                                item["id"], DETAIL_OUTCOME_LOAD_FAILED,
+                                diagnosis)
+                                + " (page not real or challenge, "
+                                "keeping list data)")
                     except Exception as exc:  # noqa: BLE001 - one bad detail must not kill the run
                         detail_counts["failed"] += 1
-                        log(f"detail {item['id']}: {DETAIL_OUTCOME_LOAD_FAILED} ({exc})")
+                        # Round 5: the load failed before any page
+                        # content existed (e.g. goto TargetClosedError
+                        # on build 0.0.5) — log the same diagnostic
+                        # fields as a loaded page (all empty), plus
+                        # the exception, instead of a bare outcome.
+                        log(_format_detail_log(
+                            item["id"], DETAIL_OUTCOME_LOAD_FAILED,
+                            _failed_detail_diagnosis())
+                            + f" ({exc})")
                     if delay_s:
                         await asyncio.sleep(delay_s)
                 # One summary line so the trial log answers, at a

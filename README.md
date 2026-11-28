@@ -50,29 +50,36 @@ v0.1.0 不做。
 必填二选一：`location` 或 `locationIdentifier`（给一个即可；两个都给
 时 `locationIdentifier` 赢）。其余全是选填：
 
-- 内置映射（Round 3 建、Round 4 扩到 12 个，2026-11-28）：London →
+- 内置映射（Round 3 建、Round 4 扩到 12 个、Round 5 加 Leeds 到 13 个，2026-11-28）：London →
   `REGION^87490`、Bristol → `REGION^219`、Camden Town → `REGION^85262`、
   Manchester → `REGION^904`、Manchester City Centre → `REGION^94019`、
   Birmingham → `REGION^162`、Edinburgh → `REGION^475`、Glasgow →
-  `REGION^550`、Glasgow City Centre → `REGION^93616`、Leeds City Centre →
-  `REGION^96885`、Liverpool → `REGION^813`、Liverpool City Centre →
-  `REGION^94022`。每个值均来自实测或真实 Rightmove 搜索 URL（见
-  `src/main.py::KNOWN_LOCATION_IDENTIFIERS` 注释），填城市名即直接用，
-  不走 typeahead —— 即使两个 typeahead 端点都 403 也能跑。注意：只有
-  "Leeds City Centre" 进了映射，单独的 "Leeds" 没进（没找到可核实的
-  Leeds 市值）；"Edinburgh, City Of"（`REGION^61464`，议会区）也没进，
-  与 Edinburgh 市（`REGION^475`）是两个不同区域。其他城市仍走
-  typeahead；typeahead 全失败时直接传 identifier，或把
-  `apifyProxyGroups` 切到 `["UNBLOCKER"]` 再跑。**暖会话重试已证伪
-  （Round 4，2026-11-28，构建 0.0.4 Manchester 复试：暖会话后 LOS
-  仍 403）**——住宅出口 IP 在边缘层被标记，不是会话门控；代码里第 4
-  路还留着（一次廉价请求），但不要再指望它。
-- 详情诊断（Round 4）：每次详情加载都会在日志里记一行 outcome
+  `REGION^550`、Glasgow City Centre → `REGION^93616`、Leeds → `REGION^787`、
+  Leeds City Centre → `REGION^96885`、Liverpool → `REGION^813`、Liverpool City Centre →
+  `REGION^94022`。每个值均来自实测、真实 Rightmove 搜索 URL 或 LOS typeahead
+  实测回包（见 `src/main.py::KNOWN_LOCATION_IDENTIFIERS` 注释），填城市名即直接用，
+  不走 typeahead —— 即使两个 typeahead 端点都 403 也能跑。注意：Leeds
+  （`REGION^787`，Round 5，2026-11-28 UNBLOCKER 下 LOS 回的是 XML
+  `<TypeaheadDTO><matches><matches><id>787</id><type>REGION</type>
+  <displayName>Leeds, West Yorkshire</displayName>`）和 Leeds City Centre
+  （`REGION^96885`）是两个不同区域，别混淆；"Edinburgh, City Of"
+  （`REGION^61464`，议会区）也没进，与 Edinburgh 市（`REGION^475`）
+  是两个不同区域。其他城市仍走 typeahead；typeahead 全失败时直接传
+  identifier，或把 `apifyProxyGroups` 切到 `["UNBLOCKER"]` 再跑。
+  **暖会话重试已证伪（Round 4，2026-11-28，构建 0.0.4 Manchester
+  复试：暖会话后 LOS 仍 403）**——住宅出口 IP 在边缘层被标记，不是会话
+  门控；代码里第 4 路还留着（一次廉价请求，显式 30 秒超时），但不要再
+  指望它。typeahead 解析器同时接受 JSON 与 XML（Round 5）：先按
+  content-type 分流，再按内容嗅探兜底。
+- 详情诊断（Round 4，Round 5 补齐失败分支）：每次详情加载都会在日志里记一行 outcome
   （`detail <id>: detail_history_ok / detail_no_history_on_page /
   detail_history_parse_missed / detail_no_next_data /
   detail_load_failed`，附 `history_keys / history_lists / raw_entries /
   parsed`），跑完再记一行 `details: …` 汇总。London 复试 10 条
   priceHistory 全空的原因，下一轮试跑看这两行日志就能定性，不用再猜。
+  Round 5 之前加载失败的那行只有 outcome、没有诊断字段（构建 0.0.5 的
+  10 条全是 `detail_load_failed` + goto 报错原文），现在失败分支也记
+  同样字段（`next_data=False`、空 history 字段、`parsed=0`）。
   详情解析另加递归回退：价格历史不在候选键路径下时，全文搜
   `__NEXT_DATA__` 里任何能归一化出带价条目的 history 列表。
 
@@ -140,7 +147,9 @@ priceHistory, soldPrice, description, scrapedAt
    键路径全是候选路径（代码里列清了），从未在真实详情页上验证过。
    2026-11-28 London 复试：10 条 `priceHistory` 全空。Round 4 已加
    诊断（每条详情一行 outcome + 跑完一行 `details: …` 汇总，见上）与
-   递归回退（history 列表嵌在意外位置也能找到），下一轮试跑先看这两
+   递归回退（history 列表嵌在意外位置也能找到），Round 5 补齐了失败
+   分支的诊断字段（构建 0.0.5 的 10 条全是 `detail_load_failed` 且
+   没有诊断字段，原因是 goto 时浏览器/上下文已关闭）。下一轮试跑先看这两
    行日志定性：`no_history` 占多数 = 页上真没历史；`parse_missed` 占
    多数 = 解析器是缺口；`failed` / `no_next_data` 占多数 = 加载是缺口。
 5. **typeahead 端点**（`los.rightmove.co.uk/typeahead?query=…&limit=10&exclude=STREET`，
