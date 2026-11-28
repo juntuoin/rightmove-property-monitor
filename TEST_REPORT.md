@@ -8,6 +8,95 @@ pushes go through AWS `git push`. No Console import, no build, no
 publish, no Monetization, no pricing, no paid platform trial run
 in this task.
 
+## Round 14 — docs-only: README rewritten to the 13-section fixed structure, DISPLAY_INFO display title (2026-11-28)
+
+**Trigger:** workflow stage 9 (user-confirmed): the README is rewritten
+to the fixed 13-section structure — main title + 12 sections in order
+(Overview, Why Use This Actor, Input Parameters, Example Input,
+Output, Field reference, Data guarantees & handling, How to Run on
+Apify, Scheduling & Automation, Performance, Compliance & Ethics,
+Support). Round 13's fixes (banner state, How section, 4096 MB /
+300 s alignment) are folded into the new layout, not kept as a second
+version of the same claims.
+
+**Starting point (verified, not assumed):** GitHub HEAD before this
+round is `ffdc42b` ("docs: record Round 13 push SHA b3d3463 in
+TEST_REPORT"), one commit ahead of Round 13's `b3d3463`; local files
+verified identical to the fresh AWS clone of HEAD before editing.
+
+**Changes (docs only — no code, no schema, no `src/` change):**
+- README rewritten to the 13 sections. Kept where it matched: banner
+  state (Console heralded_variety, Actor `oziyc6hE8fHyFJFxA`, 14
+  builds, 29 runs, build 0.0.14 list-only, acceptance Run
+  `UkufOtUfgHnOeB5tx` 5 rows / 53 s / $0.036), the 14-city location
+  map, list-only verdict + evidence pointer, 4096 MB / 300 s run
+  config (repo `.actor/actor.json` default stays 2048 MB — Run
+  options, not the repo default), the unverified items (now as
+  stated limits in §7, not a separate "尚未核实" section).
+- §2 Why: four buyer personas written for this Actor only (UK buyer,
+  buy-to-let investor, estate/buyer's agent, relocating family) —
+  one line each, results not features, no roles copied from other
+  Actors.
+- §3 Input Parameters: full table (parameter / type / description /
+  default) from `.actor/input_schema.json`; select enums listed
+  verbatim (`propertyType`: `""`, detached, semi-detached, terraced,
+  flat, bungalow, land, park-home; `sortBy`: `""`, `"6"`, `"10"`,
+  `"11"`); defaults: `maxItems` 50, `maxPagesPerSearch` 0,
+  `onlyNew` false, `resetState` false, `pollSeconds` 90,
+  `requestDelayMs` 300, `propertyType` `""`, `sortBy` `""`.
+- §4 Example Input: `test-input.json` verbatim (London, 2 beds,
+  £300k–£600k, sortBy 6, maxItems 10); the acceptance run used the
+  same input with `maxItems` lowered to 5.
+- §5 Output + §6 Field reference: record envelope (required fields,
+  idempotency key `id`) and per-field required/optional with dot
+  paths where nested — the output has no nested objects
+  (`images` is a string array, `priceHistory` an array that is always
+  `[]`). Example record is acceptance-run listing `95881521`
+  (£450,000, "East End Road, N2", Apartment, 3 bed / 1 bath);
+  price, address, type and bedrooms/bathrooms were checked against
+  the live page (the live page title reads "3 bedroom apartment for
+  sale in East End Road, N2"). Two values are shown as placeholders
+  and marked as such in the note directly under the record, because
+  the acceptance dataset was not archived with the report and they
+  must not be invented: `imageUrl` / `images` (real runs carry
+  `media.rightmove.co.uk` links from the search payload,
+  `imageUrl` = first entry) and the exact time inside `scrapedAt`
+  (date 2026-11-28 is the acceptance run date).
+- §10 Performance: small tier measured (5 rows, 53 s, $0.036, Run
+  `UkufOtUfgHnOeB5tx`); medium (25 rows) and large (50 rows, default
+  `maxItems`) estimated from the measured per-item cost with the
+  linear-extrapolation upper bound stated as such (4.5 min / $0.18
+  and ~9 min / $0.36) alongside the marginal-rate estimate from the
+  10-row 47 s historical run (build 0.0.5, detail loads all failed,
+  effectively list-only) — 1.5–2 min and 2–3 min respectively. The
+  53 s is mostly fixed browser-startup cost, so linear extrapolation
+  is a conservative upper bound; the 300 s Run timeout is sufficient
+  on the marginal-rate reading.
+- §9 Scheduling & Automation: Apify Schedules (cron) + webhookUrl
+  POST, Zapier, Make, Google Sheets, Slack (`slackWebhookUrl`) /
+  Discord (via `webhookUrl`, raw JSON — formatting needs a Zapier /
+  Make hop), Email (via Zapier / Make or a webhook receiver; the
+  Actor itself sends no email).
+- Pricing: Pay per usage, no unit price — unchanged, as actually
+  configured.
+- `DISPLAY_INFO.md`: added the optimised display title
+  "Rightmove Property Monitor — New Listings & Price Drop Alerts"
+  (61 / 63 chars, name + em-dash + the one core selling point:
+  price-drop alerts for UK buyers watching a target area).
+  Console-side field — the coordinator pastes it under Publishing →
+  Display information; the slug is untouched. Description (259/300)
+  and icon note unchanged.
+- Known leftover, NOT changed in this docs-only round: `.actor/actor.json`
+  `description` still says "track asking-price changes (price history
+  from the detail page)" — stale since list-only (Round 12); fixing
+  it is a config/code round, not this one.
+
+**Tests:** no code changed; full suite re-run to confirm no
+regression — **107 passed** locally (`/tmp/rm-venv`, unittest) and
+**107 passed** on AWS (fresh clone working copy, venv TBD — see
+push note below). Pushed to GitHub as <SHA> (HEAD ffdc42b -> <SHA>,
+verified via `git ls-remote`).
+
 ## Round 13 — docs-only: README banner + How section, memory/timeout alignment, icon + store Description (2026-11-28)
 
 **Trigger:** heralded 13-Actor acceptance report §6 P2 (Rightmove

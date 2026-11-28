@@ -5,6 +5,16 @@ are **not** synced from the repo: `actor.json`'s `description` does
 not propagate to the store page, and whether a repo-root `icon.png`
 is picked up by the Console build is unverified (Jobindex uses the
 same convention — repo-root `icon.png`, 1600×1600 — also unverified).
+The display title below is likewise a Console-side field: paste it
+under Publishing → Display information. The Actor slug is unchanged.
+
+## Display title (61 / 63 chars)
+
+> Rightmove Property Monitor — New Listings & Price Drop Alerts
+
+Core selling point (one only, against the stage-0 business problem):
+price-drop alerts for UK buyers watching a target area — the drop
+alert is the product, not a feature.
 
 ## Description (259 / 300 chars)
 
