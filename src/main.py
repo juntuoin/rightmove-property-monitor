@@ -186,6 +186,64 @@ What is NOT verified yet (platform trial must confirm)
   next trial's log can tell a dead browser from a dead page.
   Any browser-rebuild / probe / concurrency fix stays with the
   Zillow-side investigation — not guessed here.
+  Round 7 (2026-11-28): the build 0.0.7 re-trial ran all three
+  stations at 4GB memory. Memory is NOT the bottleneck — no
+  browser died (no ``browser_alive=`` / ``page_closed=`` lines,
+  no exit 91, Leeds' search page loaded normally) and the memory
+  peaks were 1.0 / 1.1 / 1.7 GB, far below 4GB. But all three
+  stations TIMED OUT at 300s with 0 rows in the dataset, and the
+  detail failure mode changed: no more TargetClosedError —
+  instead ``detail_load_failed (next_data=False, history_keys=[],
+  history_lists=0, raw_entries=0, parsed=0) (page not real or
+  challenge, keeping list data)`` — and the whole 300s run only
+  attempted 2 details (11 log lines total).
+  Round 8 (2026-11-28): three code findings, all verified
+  against this file, not assumed. (a) The "(page not real or
+  challenge)" label is an INFERENCE, not evidence: the detail
+  loop discarded the HTTP status and ``saw_challenge`` from
+  ``_load_real_page`` and the log line never printed the title
+  or HTML length, so the trial log cannot distinguish a
+  challenge page from a blank shell or a redirect. What IS
+  established: the goto SUCCEEDED (no exception — the exception
+  branch would have logged it), content was read, and it had no
+  ``__NEXT_DATA__`` after the full 90s poll, on BOTH residential
+  and UNBLOCKER — so it is not proxy-group-specific, and it is
+  not the browser dying. ``_is_real_page`` for a detail is
+  effectively ``__NEXT_DATA__``-only ("propertyCard" never
+  occurs on a detail page), which is the right strictness for
+  DATA (a real Next.js detail page always embeds
+  ``__NEXT_DATA__`` and the parser reads nothing else), so the
+  check did not lose data — it mislabelled the outcome. Round 8
+  splits the classification (challenge markers -> new
+  ``detail_challenge``; loaded-but-no-tag ->
+  ``detail_no_next_data``; only goto/exception/timeout stays
+  ``detail_load_failed``), adds a detail-specific real-page
+  fallback (asking price + property title), and logs the
+  evidence (HTTP status, title, HTML length, saw_challenge)
+  on every non-real detail line. (b) The "per-detail 60s /
+  stage 210s" budgets NEVER EXISTED in this codebase (no such
+  constant, no wait_for, no deadline — grep-verified): the real
+  bound per detail was ``page.goto`` 90s + the poll loop
+  ``poll_seconds`` 90s = ~180s, and the detail loop had no
+  stage budget at all, so 2 challenged details at ~150s each
+  ate the 300s platform timeout. Round 8 adds both budgets for
+  real: ``DETAIL_TIMEOUT_S = 60`` enforced inside
+  ``_load_real_page`` by a monotonic deadline (goto timeout and
+  each poll wait capped at the remaining budget) plus a hard
+  ``asyncio.wait_for`` backstop 10s later for the unbounded
+  ``page.content()`` / ``title()`` reads, and
+  ``DETAIL_STAGE_BUDGET_S = 210`` for the whole detail stage.
+  (c) The 0-row dataset is a push-timing regression, also
+  verified in code: ``push`` ran ONLY after the entire detail
+  stage (``for item in collected: await push(item)`` after the
+  browser block). In rounds 5/6 details failed FAST
+  (TargetClosedError at once), so the loop finished and the
+  push ran — 10 rows. In round 7 details hung ~150s each, the
+  platform killed the run mid-loop, and the push never ran.
+  Round 8 streams the push: each item is pushed immediately
+  after its detail attempt (or unenriched when the stage
+  budget is exhausted), so a kill mid-stage keeps every row
+  pushed so far. The list fetch itself is untouched.
 Rentals are a different search (different URL, weekly prices) and are
 deliberately out of scope for v0.1.0.
 """
@@ -252,6 +310,26 @@ TELEGRAM_MAX_CHARS = 4096
 SLACK_MAX_CHARS = 40000
 NOTIFICATION_CHUNK_DELAY_S = 1.0
 STATE_STORE_NAME = "rightmove-property-state"
+
+# Detail-page budgets (round 8, 2026-11-28). NEITHER existed before
+# this round: the build 0.0.7 trial's "per-detail 60s / stage 210s"
+# were assumed, not implemented — the real bound per detail was
+# ``page.goto`` 90s + the poll loop (``poll_seconds`` 90s) = ~180s,
+# and the detail loop had no stage budget at all, so two challenged
+# detail pages at ~150s each ate the whole 300s platform timeout.
+# Now each detail load is capped at DETAIL_TIMEOUT_S, enforced
+# inside ``_load_real_page`` by a monotonic deadline (the goto
+# timeout and every poll wait are capped at the remaining budget),
+# with a hard ``asyncio.wait_for`` backstop
+# DETAIL_HARD_TIMEOUT_GRACE_S later in ``_enrich_details_and_push``
+# covering the unbounded ``page.content()`` / ``title()`` reads;
+# and the whole detail stage stops after DETAIL_STAGE_BUDGET_S,
+# pushing the remaining items unenriched instead of the run dying
+# with 0 rows. Search-page loads keep the old behaviour (goto 90s
+# + full poll, no budget) — the search page loaded fine in round 7.
+DETAIL_TIMEOUT_S = 60
+DETAIL_STAGE_BUDGET_S = 210
+DETAIL_HARD_TIMEOUT_GRACE_S = 10
 
 # sortType values as cited in the task brief (6 = newest,
 # 10 = price ascending, 11 = price descending). UNVERIFIED against a
@@ -422,10 +500,19 @@ def _challenge_present(html_text: str, title: str | None) -> bool:
     """
     low = html_text.lower()
     keys = ["just a moment", "attention required", "access denied",
-            "captcha", "please verify", "error 54113"]
+            "captcha", "please verify", "error 54113",
+            # Round 8: generic bot-check-interstitial markers
+            # (Cloudflare / DataDome style). These only affect the
+            # challenge LABEL, never the data: a real listing page
+            # never carries them in its own copy.
+            "checking your browser", "verify you are human",
+            "unusual traffic"]
     if any(k in low for k in keys):
         return True
-    return "just a moment" in (title or "").lower()
+    # Round 8: the title carries the same markers (a challenge
+    # page's title is often the only signal — e.g. "Verify you
+    # are a human" with a JS-rendered body).
+    return any(k in (title or "").lower() for k in keys)
 
 
 async def _open_page(browser, proxy: str | None):
@@ -582,6 +669,32 @@ def extract_search_listings(html_text: str) -> tuple[list[dict], int | None, boo
 def _is_real_page(html_text: str, title: str | None) -> bool:
     """Real-data signal: __NEXT_DATA__ present, or propertyCard markup."""
     return "__NEXT_DATA__" in html_text or "propertyCard" in html_text
+
+
+_DETAIL_PRICE_RE = re.compile(r"£\s?[\d,]{4,}")
+
+
+def _is_real_detail_page(html_text: str, title: str | None) -> bool:
+    """Real-detail-page signal (round 8).
+
+    Primary: ``__NEXT_DATA__`` — a real Rightmove detail page is
+    a Next.js page and always embeds it (same as the search page,
+    probe-verified). Fallback: an asking price (``£...``) plus a
+    property title — covers a detail page served without its data
+    tag (shape change), which the strict check would mislabel a
+    challenge. A challenge / blank / interstitial page shows
+    neither a price nor a property title. This only changes the
+    CLASSIFICATION (loaded vs challenge): a page without
+    ``__NEXT_DATA__`` still yields no priceHistory, because the
+    parser reads ``__NEXT_DATA__`` only — it is diagnosed as
+    ``detail_no_next_data``, not silently dropped.
+    """
+    if "__NEXT_DATA__" in (html_text or ""):
+        return True
+    if not _DETAIL_PRICE_RE.search(html_text or ""):
+        return False
+    low_title = (title or "").lower()
+    return "rightmove" in low_title or "for sale" in low_title
 
 
 # ---------------------------------------------------------------------------
@@ -1597,6 +1710,31 @@ DETAIL_OUTCOME_NO_HISTORY = "detail_no_history_on_page"
 DETAIL_OUTCOME_PARSE_MISSED = "detail_history_parse_missed"
 DETAIL_OUTCOME_NO_NEXT_DATA = "detail_no_next_data"
 DETAIL_OUTCOME_LOAD_FAILED = "detail_load_failed"
+# Round 8: challenge markers present on a page that DID load
+# (goto succeeded, content read). Split out of
+# detail_load_failed — which now means only goto / exception /
+# timeout deaths — so the next trial's counts say challenge vs
+# no-data vs failed instead of lumping all three as "failed".
+DETAIL_OUTCOME_CHALLENGE = "detail_challenge"
+
+
+def _detail_evidence_suffix(http_status, title, html_text, saw_challenge) -> str:
+    """Evidence for a non-real detail page, for the log line.
+
+    Round 8: the build 0.0.7 trial's log could not say whether a
+    detail page was a challenge, a blank shell or a redirect —
+    the loop discarded the HTTP status and saw_challenge, and
+    the formatter never printed the title or HTML length. This
+    suffix carries all four, so the next trial's line is
+    evidence, not an inference. The title is page-controlled
+    text, so it is whitespace-collapsed and truncated.
+    """
+    clean_title = " ".join(str(title or "").split())[:80]
+    return (
+        f"(HTTP {http_status}, title {clean_title!r}, "
+        f"html_len={len(html_text or '')}, "
+        f"saw_challenge={str(bool(saw_challenge)).lower()})"
+    )
 
 
 def diagnose_detail_page(html_text: str) -> dict:
@@ -1778,6 +1916,158 @@ def enrich_from_detail(item: dict, detail: dict) -> dict:
     if detail.get("sizeSqft") is not None and not item.get("sizeSqft"):
         item["sizeSqft"] = detail["sizeSqft"]
     return item
+
+
+async def _enrich_details_and_push(
+    items: list[dict],
+    *,
+    load_detail,
+    push,
+    log,
+    detail_timeout_s: float = DETAIL_TIMEOUT_S,
+    stage_budget_s: float = DETAIL_STAGE_BUDGET_S,
+    hard_timeout_grace_s: float = DETAIL_HARD_TIMEOUT_GRACE_S,
+    delay_s: float = 0.0,
+    liveness=None,
+    now=time.monotonic,
+) -> dict:
+    """Detail enrichment with streaming push (round 8).
+
+    ``load_detail(item)`` returns the ``_load_real_page`` tuple
+    (html, title, http_status, saw_challenge) for one listing.
+    Each item is pushed IMMEDIATELY after its detail attempt —
+    before this round the push ran only after the whole detail
+    stage, so a platform timeout mid-stage (build 0.0.7: two
+    challenged details ate 300s) lost every collected row and the
+    dataset was 0 rows. Now a kill mid-stage keeps every row
+    pushed so far; rows whose detail never ran are pushed
+    unenriched (list data only — the same as a failed detail).
+    The list fetch itself is untouched; only the push timing
+    moved.
+
+    Budgets: each detail load is capped at ``detail_timeout_s``
+    inside ``load_detail`` (monotonic deadline in
+    ``_load_real_page``) with a hard ``asyncio.wait_for`` backstop
+    ``hard_timeout_grace_s`` later, covering the unbounded
+    ``page.content()`` / ``title()`` reads; the whole stage stops
+    after ``stage_budget_s`` and the remaining items are pushed
+    unenriched. A per-detail ``TimeoutError`` counts as failed,
+    never kills the run; an ``asyncio.CancelledError`` (platform
+    kill) is NOT caught — it propagates, and the already-pushed
+    rows survive it. ``liveness`` (optional callable returning
+    the ``_browser_liveness`` string) is appended to exception
+    lines. Returns the detail counts dict.
+    """
+    counts = {
+        "attempted": 0,
+        "loaded": 0,
+        "with_history": 0,
+        "no_history": 0,
+        "parse_missed": 0,
+        "no_next_data": 0,
+        "challenged": 0,
+        "failed": 0,
+    }
+    stage_deadline = now() + stage_budget_s
+    hard_timeout = detail_timeout_s + hard_timeout_grace_s
+    remaining = list(items)
+    while remaining:
+        if now() >= stage_deadline:
+            log(
+                f"detail stage budget exhausted after "
+                f"{stage_budget_s:g}s: pushing the remaining "
+                f"{len(remaining)} listing(s) without details"
+            )
+            break
+        item = remaining.pop(0)
+        if not item.get("listingUrl"):
+            await push(item)
+            continue
+        counts["attempted"] += 1
+        try:
+            html_text, title, http_status, saw_challenge = await asyncio.wait_for(
+                load_detail(item), timeout=hard_timeout
+            )
+        except TimeoutError:
+            counts["failed"] += 1
+            log(_format_detail_log(
+                item["id"], DETAIL_OUTCOME_LOAD_FAILED,
+                _failed_detail_diagnosis())
+                + f" (detail timed out after {detail_timeout_s:g}s "
+                f"(hard backstop {hard_timeout:g}s)"
+                + (f"; {liveness()}" if liveness else "") + ")")
+            await push(item)
+            if delay_s:
+                await asyncio.sleep(delay_s)
+            continue
+        except Exception as exc:  # noqa: BLE001 - one bad detail must not kill the run
+            counts["failed"] += 1
+            log(_format_detail_log(
+                item["id"], DETAIL_OUTCOME_LOAD_FAILED,
+                _failed_detail_diagnosis())
+                + f" ({exc}"
+                + (f"; {liveness()}" if liveness else "") + ")")
+            await push(item)
+            if delay_s:
+                await asyncio.sleep(delay_s)
+            continue
+        if _is_real_detail_page(html_text, title) and not _challenge_present(html_text, title):
+            counts["loaded"] += 1
+            detail, diagnosis = parse_detail_html_with_diagnosis(html_text)
+            enrich_from_detail(item, detail)
+            outcome = diagnosis["outcome"]
+            if outcome == DETAIL_OUTCOME_OK:
+                counts["with_history"] += 1
+            elif outcome == DETAIL_OUTCOME_NO_HISTORY:
+                counts["no_history"] += 1
+            elif outcome == DETAIL_OUTCOME_PARSE_MISSED:
+                counts["parse_missed"] += 1
+            else:  # detail_no_next_data
+                counts["no_next_data"] += 1
+            log(_format_detail_log(item["id"], outcome, diagnosis))
+        elif _challenge_present(html_text, title):
+            counts["challenged"] += 1
+            diagnosis = diagnose_detail_page(html_text)
+            diagnosis["outcome"] = DETAIL_OUTCOME_CHALLENGE
+            log(_format_detail_log(
+                item["id"], DETAIL_OUTCOME_CHALLENGE, diagnosis)
+                + " (challenge page, keeping list data) "
+                + _detail_evidence_suffix(
+                    http_status, title, html_text, saw_challenge))
+        else:
+            counts["no_next_data"] += 1
+            diagnosis = diagnose_detail_page(html_text)
+            diagnosis["outcome"] = DETAIL_OUTCOME_NO_NEXT_DATA
+            log(_format_detail_log(
+                item["id"], DETAIL_OUTCOME_NO_NEXT_DATA, diagnosis)
+                + " (page loaded but no __NEXT_DATA__, "
+                "keeping list data) "
+                + _detail_evidence_suffix(
+                    http_status, title, html_text, saw_challenge))
+        await push(item)
+        if delay_s:
+            await asyncio.sleep(delay_s)
+    # Stage budget exhausted (or loop finished): push whatever was
+    # never attempted, unenriched — a timeout must never lose rows.
+    for item in remaining:
+        await push(item)
+    # One summary line so the trial log answers, at a glance, why
+    # priceHistory is empty (round 4): if no_history dominates,
+    # the pages genuinely carry no history; if parse_missed
+    # dominates, the parser is the gap; if failed/no_next_data /
+    # challenged dominates, the loads are the gap — not the parser.
+    log(
+        "details: "
+        f"{counts['attempted']} attempted, "
+        f"{counts['loaded']} loaded, "
+        f"{counts['with_history']} with priceHistory>0, "
+        f"{counts['no_history']} loaded but no history on page, "
+        f"{counts['parse_missed']} history present but unparsed, "
+        f"{counts['no_next_data']} loaded but no __NEXT_DATA__, "
+        f"{counts['challenged']} challenged, "
+        f"{counts['failed']} failed to load"
+    )
+    return counts
 
 
 # ---------------------------------------------------------------------------
@@ -2016,31 +2306,61 @@ def post_telegram(
 # Browser run
 # ---------------------------------------------------------------------------
 
-async def _load_real_page(page, url: str, poll_seconds: int) -> tuple[str, str | None, int | None, bool]:
+async def _load_real_page(page, url: str, poll_seconds: int, *, budget_s: float | None = None, is_real=None) -> tuple[str, str | None, int | None, bool]:
     """Load a URL and poll until it is a real page (or the poll runs
     out). Returns (html, title, http_status, saw_challenge). Never
-    raises for a bad page — the caller judges the result."""
-    resp = await page.goto(url, wait_until="domcontentloaded", timeout=90000)
+    raises for a bad page — the caller judges the result.
+
+    Round 8: ``budget_s`` caps the WHOLE load (goto + poll +
+    final reads) by a monotonic deadline. Before this round the
+    real bound was goto 90s + the poll loop (``poll_seconds`` 90s)
+    = ~180s per call, with no per-detail or stage budget anywhere
+    — two challenged detail pages at ~150s each ate the 300s
+    platform timeout (build 0.0.7). With a budget the goto timeout
+    is min(90s, remaining), each poll wait is min(5s, remaining),
+    and the final content/title reads are skipped once the
+    deadline passes (the last polled values are returned).
+    Without a budget the behaviour is unchanged (search pages).
+    ``is_real`` overrides the real-page test (detail pages pass
+    ``_is_real_detail_page``); the default is ``_is_real_page``.
+    """
+    check = is_real or _is_real_page
+    deadline = time.monotonic() + budget_s if budget_s is not None else None
+
+    def _remaining_ms() -> int:
+        if deadline is None:
+            return 90000
+        return max(1, int((deadline - time.monotonic()) * 1000))
+
+    resp = await page.goto(url, wait_until="domcontentloaded", timeout=_remaining_ms())
     http_status = resp.status if resp else None
     saw_challenge = False
     html_text, title = "", None
     for _ in range(max(1, poll_seconds // 5)):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         html_text = await page.content()
         title = await page.title()
-        if _is_real_page(html_text, title):
+        if check(html_text, title):
             break
         if _challenge_present(html_text, title):
             saw_challenge = True
-        await page.wait_for_timeout(5000)
-    html_text = await page.content()
-    title = await page.title()
+        wait_ms = 5000 if deadline is None else max(
+            0, int((deadline - time.monotonic()) * 1000))
+        if wait_ms:
+            await page.wait_for_timeout(min(5000, wait_ms))
+    if deadline is None or time.monotonic() < deadline:
+        html_text = await page.content()
+        title = await page.title()
     return html_text, title, http_status, saw_challenge
 
 
 async def run_browser(actor_input: dict, push, log) -> dict:
     """Camoufox run: resolve area -> page through search results ->
     optional detail enrichment -> push. ``push`` is an async callable
-    taking one output record. Returns a summary dict."""
+    taking one output record; rows are pushed as they are processed
+    (round 8: streaming push — a platform timeout mid-detail-stage
+    must not lose already-collected rows). Returns a summary dict."""
     location = (actor_input.get("location") or "").strip()
     location_identifier_in = actor_input.get("locationIdentifier") or None
     max_items = int(actor_input.get("maxItems") or 50)
@@ -2135,83 +2455,41 @@ async def run_browser(actor_input: dict, push, log) -> dict:
                 "no_history": 0,
                 "parse_missed": 0,
                 "no_next_data": 0,
+                "challenged": 0,
                 "failed": 0,
             }
             if fetch_details:
-                for item in collected:
-                    if not item.get("listingUrl"):
-                        continue
-                    detail_counts["attempted"] += 1
-                    try:
-                        html_text, title, _status, _saw = await _load_real_page(
-                            page, item["listingUrl"], poll_seconds
-                        )
-                        if _is_real_page(html_text, title) and not _challenge_present(html_text, title):
-                            detail_counts["loaded"] += 1
-                            detail, diagnosis = parse_detail_html_with_diagnosis(html_text)
-                            enrich_from_detail(item, detail)
-                            outcome = diagnosis["outcome"]
-                            if outcome == DETAIL_OUTCOME_OK:
-                                detail_counts["with_history"] += 1
-                            elif outcome == DETAIL_OUTCOME_NO_HISTORY:
-                                detail_counts["no_history"] += 1
-                            elif outcome == DETAIL_OUTCOME_PARSE_MISSED:
-                                detail_counts["parse_missed"] += 1
-                            else:  # detail_no_next_data
-                                detail_counts["no_next_data"] += 1
-                            log(_format_detail_log(
-                                item["id"], outcome, diagnosis))
-                        else:
-                            detail_counts["failed"] += 1
-                            # Round 5: a non-real / challenge page is
-                            # still diagnosed (its HTML exists — the
-                            # fields say whether __NEXT_DATA__ was
-                            # even there), with the outcome forced to
-                            # load_failed, so this line has the same
-                            # fields as a loaded page's line.
-                            diagnosis = diagnose_detail_page(html_text)
-                            diagnosis["outcome"] = DETAIL_OUTCOME_LOAD_FAILED
-                            log(_format_detail_log(
-                                item["id"], DETAIL_OUTCOME_LOAD_FAILED,
-                                diagnosis)
-                                + " (page not real or challenge, "
-                                "keeping list data)")
-                    except Exception as exc:  # noqa: BLE001 - one bad detail must not kill the run
-                        detail_counts["failed"] += 1
-                        # Round 5: the load failed before any page
-                        # content existed (e.g. goto TargetClosedError
-                        # on build 0.0.5) — log the same diagnostic
-                        # fields as a loaded page (all empty), plus
-                        # the exception, instead of a bare outcome.
-                        log(_format_detail_log(
-                            item["id"], DETAIL_OUTCOME_LOAD_FAILED,
-                            _failed_detail_diagnosis())
-                            + f" ({exc}; {_browser_liveness(browser, page)})")
-                    if delay_s:
-                        await asyncio.sleep(delay_s)
-                # One summary line so the trial log answers, at a
-                # glance, why priceHistory is empty (round 4): if
-                # no_history dominates, the pages genuinely carry no
-                # history; if parse_missed dominates, the parser is
-                # the gap; if failed/no_next_data dominates, the
-                # loads are the gap — not the parser.
-                log(
-                    "details: "
-                    f"{detail_counts['attempted']} attempted, "
-                    f"{detail_counts['loaded']} loaded, "
-                    f"{detail_counts['with_history']} with priceHistory>0, "
-                    f"{detail_counts['no_history']} loaded but no history on page, "
-                    f"{detail_counts['parse_missed']} history present but unparsed, "
-                    f"{detail_counts['no_next_data']} loaded but no __NEXT_DATA__, "
-                    f"{detail_counts['failed']} failed to load"
+                # Round 8: each detail load is capped at
+                # DETAIL_TIMEOUT_S inside _load_real_page (monotonic
+                # deadline) with a hard asyncio.wait_for backstop in
+                # _enrich_details_and_push; the whole stage stops
+                # after DETAIL_STAGE_BUDGET_S. Rows are pushed as
+                # they are processed (streaming) — the old code
+                # pushed only after the whole stage, so a platform
+                # timeout mid-stage lost every collected row.
+                async def _load_detail(item):
+                    return await _load_real_page(
+                        page, item["listingUrl"], poll_seconds,
+                        budget_s=DETAIL_TIMEOUT_S,
+                        is_real=_is_real_detail_page,
+                    )
+
+                detail_counts = await _enrich_details_and_push(
+                    collected,
+                    load_detail=_load_detail,
+                    push=push,
+                    log=log,
+                    delay_s=delay_s,
+                    liveness=lambda: _browser_liveness(browser, page),
                 )
+            else:
+                for item in collected:
+                    await push(item)
         finally:
             await page.close()
             if context is not None:
                 await context.close()
 
-    for item in collected:
-        await push(item)
     return {
         "items": len(collected),
         "pagesLoaded": pages_loaded,
@@ -2223,6 +2501,7 @@ async def run_browser(actor_input: dict, push, log) -> dict:
         "detailsNoHistory": detail_counts["no_history"],
         "detailsParseMissed": detail_counts["parse_missed"],
         "detailsNoNextData": detail_counts["no_next_data"],
+        "detailsChallenged": detail_counts["challenged"],
         "detailsFailed": detail_counts["failed"],
     }
 

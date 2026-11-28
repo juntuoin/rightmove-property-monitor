@@ -654,3 +654,156 @@ TargetClosedError deaths are a browser/context-level problem
 the round-6 logging only diagnoses, it does not fix — the
 liveness probe will say whether the browser itself was dead);
 any city beyond the 14 mapped ones.
+
+## Round 7 — memory to 4GB re-trial: browser no longer dies, but all three stations time out at 300s with 0 rows (2026-11-28)
+
+Platform re-trial after round 6 (rebuild 0.0.7, memory raised
+1024MB -> 4GB in the run options), three runs:
+
+- London, Leeds, York: each TIMED OUT at 300 seconds, dataset
+  0 rows. The detail failure mode CHANGED: no more
+  TargetClosedError — instead `detail_load_failed
+  (next_data=False, history_keys=[], history_lists=0,
+  raw_entries=0, parsed=0) (page not real or challenge, keeping
+  list data)`. The whole 300s run attempted only 2 details (11
+  log lines total).
+- Memory is NOT the bottleneck: no browser died (no
+  `browser_alive=` / `page_closed=` lines in the logs, no exit
+  91, Leeds' search page loaded normally) and the memory peaks
+  were 1.0 / 1.1 / 1.7 GB, far below the 4GB setting.
+- The search pages loaded (listings were collected — the 0 rows
+  are a push-timing loss, not a search failure).
+
+**Discrepancy noted, not resolved here:** the repo still says
+`memoryMbytes: 2048` in `.actor/actor.json` and the README's
+Console section says memory 2048 MB / run timeout 900s, but
+this trial ran at 4GB and died at 300s — the trial's memory
+and timeout were per-run Console settings, not the repo's.
+Memory peaks (<= 1.7GB) fit in 2048MB anyway, so the repo
+value is left alone; the 300s-vs-900s timeout gap is for the
+coordinator to confirm in Console (with round-8's budgets the
+run typically finishes in ~220s: search seconds + 210s detail
+stage, so 300s is enough in the normal case — and rows now
+survive a kill regardless, see round 8c).
+
+## Round 8 — detail budgets (60s / 210s, now real), challenge split with evidence, streaming push (2026-11-28)
+
+Three findings, all verified against the code, not assumed:
+
+**(a) The "(page not real or challenge)" label was an
+inference, not evidence.** The detail loop discarded the HTTP
+status and `saw_challenge` returned by `_load_real_page`
+(`_status, _saw`) and `_format_detail_log` never printed the
+title or HTML length — so the 0.0.7 log cannot distinguish a
+challenge page from a blank shell, a consent interstitial or a
+redirect. What IS established from that log: the goto
+SUCCEEDED (no exception — the exception branch would have
+logged it), content was read, and it had no `__NEXT_DATA__`
+after the full 90s poll, on BOTH residential and UNBLOCKER —
+so it is not proxy-group-specific, and it is not the browser
+dying (rounds 5/6). `challenge` is therefore UNPROVEN for
+0.0.7; the honest label is "page loaded but never became a
+real listing page". `__NEXT_DATA__`-only is the right
+strictness for DATA (a real Next.js detail page always embeds
+it, same as the search page, probe-verified; the parser reads
+nothing else), so the check did not lose data — it mislabelled
+the outcome. The detail URL itself (`/properties/<id>`) is the
+standard Rightmove shareable form and was NOT changed: no
+evidence points at it, and the search page in the same session
+loaded fine.
+
+**(b) The "per-detail 60s / stage 210s" budgets never existed.**
+Grep-verified: no such constant, no `wait_for`, no deadline
+anywhere in the code. The real bound per detail was
+`page.goto` 90s + the poll loop (`poll_seconds` 90s = 18 x 5s)
+= ~180s, and the detail loop had no stage budget at all — so
+two challenged details at ~150s each ate the 300s platform
+timeout. The poll loop is the time sink: a page that never
+becomes real always runs the full 90s poll (the goto itself
+succeeded — the 0.0.7 lines are the not-real branch, not the
+exception branch).
+
+**(c) The 0-row dataset is a push-timing regression, verified
+in code.** `push` ran ONLY after the whole detail stage
+(`for item in collected: await push(item)` after the browser
+block). In rounds 5/6 details failed FAST (TargetClosedError
+at once), so the loop finished and the push ran — 10 rows. In
+round 7 details hung ~150s each, the platform killed the run
+mid-loop, and the push never ran.
+
+**Fix (round 8):**
+
+- (b) Budgets, now real: `DETAIL_TIMEOUT_S = 60`,
+  `DETAIL_STAGE_BUDGET_S = 210`,
+  `DETAIL_HARD_TIMEOUT_GRACE_S = 10`. `_load_real_page` takes
+  `budget_s` (detail calls pass 60): a monotonic deadline caps
+  the WHOLE load — goto timeout is min(90s, remaining), each
+  poll wait is min(5s, remaining), final content/title reads
+  are skipped once the deadline passes (last polled values
+  returned). Without a budget the behaviour is unchanged
+  (search pages). `_enrich_details_and_push` adds a hard
+  `asyncio.wait_for` backstop 10s after the per-detail budget,
+  covering the unbounded `page.content()` / `title()` reads;
+  a per-detail `TimeoutError` counts as failed, never kills the
+  run; `asyncio.CancelledError` (platform kill) is NOT caught —
+  it propagates, and already-pushed rows survive it. The stage
+  deadline is checked before each item; on exhaustion the
+  remaining items are pushed unenriched and the run proceeds.
+- (a) Classification split + evidence: new outcome
+  `detail_challenge` (challenge markers present on a loaded
+  page); a loaded page with no `__NEXT_DATA__` and no markers
+  is now `detail_no_next_data`, not `detail_load_failed`
+  (which now means only goto / exception / timeout deaths).
+  New `_is_real_detail_page`: `__NEXT_DATA__` first, fallback
+  asking-price (`£...`) + property title ("Rightmove" / "for
+  sale" in the title) for a detail served without its data tag
+  — this only changes classification, never data (a page
+  without `__NEXT_DATA__` still yields no priceHistory).
+  `_challenge_present` gains the generic interstitial markers
+  ("checking your browser", "verify you are human", "unusual
+  traffic") and now checks the title against the same marker
+  set (before, the title was only checked for "just a
+  moment"). Every non-real detail line now carries
+  `_detail_evidence_suffix`: HTTP status, title (truncated),
+  HTML length, saw_challenge — so the next trial's line is
+  evidence, not an inference. The detail summary line gains
+  "N challenged"; the run summary gains `detailsChallenged`.
+- (c) Streaming push: the detail loop is extracted into
+  `_enrich_details_and_push(items, load_detail, push, log,
+  ...)` (fake-loadable, fake-clockable); each item is pushed
+  IMMEDIATELY after its detail attempt, and items with no URL
+  are pushed without a load call. The list fetch itself is
+  untouched. `run_browser` no longer has a push loop after the
+  browser block; with `fetchDetails` off it pushes right after
+  collection.
+- Docstring: round 7 + round 8 findings recorded in the module
+  docstring (same style as rounds 3–6).
+
+**Tests:** 150/150 local (`/tmp/rm-venv`) and 150/150 on AWS
+(`/tmp/rea-probe-venv`) — 122 carried over +
+28 new (2 budget constants + challenge outcome; 1 challenge
+markers incl. title; 7 `_is_real_detail_page`; 7
+`_load_real_page` budget: never-real page returns within
+budget, goto timeout capped at remaining budget, poll waits
+capped, no-budget keeps old behaviour (goto 90000, 18x 5s
+waits, 19 content reads), real page breaks the poll early,
+challenge sets saw_challenge, detail real-check honoured via
+`is_real`; 2 evidence suffix; 9 `_enrich_details_and_push`:
+real detail enriches + pushes, challenge counts challenged
+with evidence on the line, plain page counts no_next_data,
+exception counts failed + still pushes, per-detail timeout
+(hard backstop) counts failed + still pushes, stage budget
+with a fake clock pushes the remaining item unenriched,
+platform kill (CancelledError) propagates but the earlier row
+stays pushed, no-URL item pushed without a load call, mixed
+summary line exact). `npx -y apify-cli validate-schema`:
+input valid, output valid (schemas untouched).
+
+**Push: TODO — commit + push via AWS (see worker report).**
+
+**NOT verified (platform trial must confirm):** whether a
+detail page now loads as real within 60s (the challenge /
+no-data question is still open — the next trial's evidence
+suffix will say which); whether 10 rows land in the dataset
+when details challenge (streaming push) and the run finishes
+inside 300s.

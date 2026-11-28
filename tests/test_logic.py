@@ -12,20 +12,28 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from src.main import (  # noqa: E402
+    DETAIL_OUTCOME_CHALLENGE,
     DETAIL_OUTCOME_LOAD_FAILED,
     DETAIL_OUTCOME_NO_HISTORY,
     DETAIL_OUTCOME_NO_NEXT_DATA,
     DETAIL_OUTCOME_OK,
     DETAIL_OUTCOME_PARSE_MISSED,
+    DETAIL_STAGE_BUDGET_S,
+    DETAIL_TIMEOUT_S,
+    DETAIL_HARD_TIMEOUT_GRACE_S,
     KNOWN_LOCATION_IDENTIFIERS,
     TYPEAHEAD_API_TIMEOUT_MS,
     _camoufox_launch_kwargs,
     _browser_liveness,
     _challenge_present,
+    _detail_evidence_suffix,
+    _enrich_details_and_push,
     _failed_detail_diagnosis,
     _format_detail_log,
+    _is_real_detail_page,
     _is_real_page,
     _is_unblocker_proxy,
+    _load_real_page,
     _normalize_typeahead_query,
     _parse_typeahead_body,
     _TypeaheadFailure,
@@ -1612,6 +1620,434 @@ class TestNotifications(unittest.TestCase):
                    "newOrChanged": 1, "total": 1, "items": [item]}
         self.assertEqual(list(payload["items"][0].keys())[0], "id")
         self.assertEqual(payload["items"][0]["price"], 550000)
+
+
+# ---------------------------------------------------------------------------
+# Round 8 (2026-11-28): detail budgets, challenge split, streaming push
+#
+# The build 0.0.7 trial timed out at 300s with 0 rows: two
+# challenged detail pages at ~150s each ate the whole run, and the
+# push ran only after the detail stage. Three code findings:
+# (a) the "(page not real or challenge)" label was an inference —
+# the loop discarded HTTP status / saw_challenge and the log never
+# printed title / HTML length; (b) the "per-detail 60s / stage
+# 210s" budgets never existed — the real bound was goto 90s + poll
+# 90s = ~180s per detail, no stage budget at all; (c) push timing:
+# rows were pushed only after the whole detail stage, so a kill
+# mid-stage lost everything.
+# ---------------------------------------------------------------------------
+
+RM_DETAIL_HTML = _next_data_html(
+    {"props": {"pageProps": {"propertyData": {
+        "description": "Spacious flat near the station.",
+        "priceHistory": [
+            {"date": "2026-09-01", "price": 600000},
+            {"date": "2026-11-01", "price": 550000},
+        ],
+    }}}})
+
+RM_CHALLENGE_HTML = (
+    "<html><head><title>Please verify you are a human</title></head>"
+    "<body><h1>Please verify you are a human</h1></body></html>"
+)
+
+RM_PLAIN_HTML = (
+    "<html><head><title>Something else</title></head>"
+    "<body><p>hello</p></body></html>"
+)
+
+
+class TestDetailBudgetsRound8(unittest.TestCase):
+    """The budgets are real constants now (60s per detail, 210s
+    per stage, 10s hard-backstop grace) — before round 8 no such
+    constant existed anywhere in the code."""
+
+    def test_budget_constants(self):
+        self.assertEqual(DETAIL_TIMEOUT_S, 60)
+        self.assertEqual(DETAIL_STAGE_BUDGET_S, 210)
+        self.assertEqual(DETAIL_HARD_TIMEOUT_GRACE_S, 10)
+
+    def test_challenge_outcome_is_distinct(self):
+        outcomes = {DETAIL_OUTCOME_OK, DETAIL_OUTCOME_NO_HISTORY,
+                    DETAIL_OUTCOME_PARSE_MISSED, DETAIL_OUTCOME_NO_NEXT_DATA,
+                    DETAIL_OUTCOME_LOAD_FAILED, DETAIL_OUTCOME_CHALLENGE}
+        self.assertEqual(len(outcomes), 6)
+        self.assertEqual(DETAIL_OUTCOME_CHALLENGE, "detail_challenge")
+
+
+class TestChallengeMarkersRound8(unittest.TestCase):
+    def test_generic_interstitial_markers(self):
+        for marker_html in (
+            "<html><body>Checking your browser before accessing</body></html>",
+            "<html><body>Please verify you are a human</body></html>",
+            "<html><body>We have detected unusual traffic</body></html>",
+        ):
+            with self.subTest(html=marker_html):
+                self.assertTrue(_challenge_present(marker_html, ""))
+        self.assertTrue(_challenge_present(
+            "<html><body>ok</body></html>", "Verify you are human"))
+
+
+class TestIsRealDetailPageRound8(unittest.TestCase):
+    """_is_real_detail_page: __NEXT_DATA__ first; price + property
+    title as the fallback for a detail served without its data tag.
+    A challenge / blank page shows neither."""
+
+    def test_next_data_is_real(self):
+        self.assertTrue(_is_real_detail_page(RM_DETAIL_HTML, "x"))
+
+    def test_price_plus_rightmove_title_is_real(self):
+        html = ("<html><body><span>£550,000</span></body></html>")
+        self.assertTrue(_is_real_detail_page(
+            html, "3 bed house for sale in London | Rightmove"))
+
+    def test_price_plus_for_sale_title_is_real(self):
+        html = ("<html><body><span>£550,000</span></body></html>")
+        self.assertTrue(_is_real_detail_page(
+            html, "3 bedroom house for sale in London"))
+
+    def test_price_without_title_is_not_real(self):
+        html = ("<html><body><span>£550,000</span></body></html>")
+        self.assertFalse(_is_real_detail_page(html, ""))
+        self.assertFalse(_is_real_detail_page(html, None))
+
+    def test_title_without_price_is_not_real(self):
+        self.assertFalse(_is_real_detail_page(
+            "<html><body>no price here</body></html>",
+            "3 bed house for sale in London | Rightmove"))
+
+    def test_challenge_page_is_not_real(self):
+        self.assertFalse(_is_real_detail_page(
+            RM_CHALLENGE_HTML, "Please verify you are a human"))
+
+    def test_empty_page_is_not_real(self):
+        self.assertFalse(_is_real_detail_page("", None))
+
+
+class _FakeLoadPage:
+    """Minimal page for _load_real_page: goto + content + title +
+    wait_for_timeout. ``contents`` is the HTML returned by
+    successive content() calls (the last entry repeats). The wait
+    sleeps nothing — the deadline, not the waits, bounds the test."""
+
+    def __init__(self, contents, title="Properties For Sale | Rightmove"):
+        self.contents = list(contents)
+        self._title = title
+        self.goto_timeouts = []
+        self.waits = []
+        self.content_calls = 0
+
+    async def goto(self, url, wait_until=None, timeout=None):
+        self.goto_timeouts.append(timeout)
+        return type("Resp", (), {"status": 200})()
+
+    async def content(self):
+        self.content_calls += 1
+        idx = min(self.content_calls - 1, len(self.contents) - 1)
+        return self.contents[idx]
+
+    async def title(self):
+        return self._title
+
+    async def wait_for_timeout(self, ms):
+        # Sleep a bounded slice of the requested wait (max 50ms):
+        # long enough for a budget deadline to bind inside the
+        # 18-iteration poll (budget 0.5s needs >= ~28ms/iter),
+        # short enough that the no-budget test stays fast.
+        self.waits.append(ms)
+        await asyncio.sleep(min(ms, 50) / 1000)
+
+
+class TestLoadRealPageBudgetRound8(unittest.TestCase):
+    """Round 8 (b): _load_real_page with budget_s caps the WHOLE
+    load — goto + poll + final reads — by a monotonic deadline.
+    Before this round the bound was goto 90s + poll 90s = ~180s
+    per detail, which is how 2 challenged details ate 300s."""
+
+    def _load(self, page, url="https://example.test/x", poll_seconds=90,
+              **kwargs):
+        return asyncio.run(_load_real_page(page, url, poll_seconds, **kwargs))
+
+    def test_never_real_page_returns_within_budget(self):
+        # The 0.0.7 shape: a page that never becomes real. With a
+        # 0.5s budget the call must return in well under 2s — not
+        # after the old ~180s (goto 90s + poll 90s).
+        import time
+        page = _FakeLoadPage([RM_PLAIN_HTML])
+        start = time.monotonic()
+        html, title, status, saw = self._load(page, budget_s=0.5)
+        elapsed = time.monotonic() - start
+        self.assertEqual(html, RM_PLAIN_HTML)
+        self.assertEqual(status, 200)
+        self.assertFalse(saw)
+        self.assertGreaterEqual(elapsed, 0.4)
+        self.assertLess(elapsed, 2.0)
+
+    def test_goto_timeout_capped_at_remaining_budget(self):
+        page = _FakeLoadPage([RM_PLAIN_HTML])
+        self._load(page, budget_s=0.5)
+        # ~500ms, minus the sub-millisecond the deadline check
+        # itself consumes (monotonic rounding, not a bug).
+        self.assertEqual(len(page.goto_timeouts), 1)
+        self.assertGreaterEqual(page.goto_timeouts[0], 450)
+        self.assertLessEqual(page.goto_timeouts[0], 500)
+
+    def test_poll_waits_capped_at_remaining_budget(self):
+        page = _FakeLoadPage([RM_PLAIN_HTML])
+        self._load(page, budget_s=0.5)
+        self.assertTrue(page.waits)
+        self.assertLessEqual(max(page.waits), 5000)
+        self.assertLessEqual(page.waits[0], 500)
+
+    def test_no_budget_keeps_old_behaviour(self):
+        # goto 90s, 5s waits, full 18-iteration poll on a
+        # never-real page (the fake wait sleeps nothing, so this
+        # is still fast).
+        page = _FakeLoadPage([RM_PLAIN_HTML])
+        html, _title, status, _saw = self._load(page)
+        self.assertEqual(page.goto_timeouts, [90000])
+        self.assertEqual(page.waits, [5000] * 18)
+        self.assertEqual(page.content_calls, 19)  # 18 polls + final read
+        self.assertEqual(html, RM_PLAIN_HTML)
+        self.assertEqual(status, 200)
+
+    def test_real_page_breaks_poll_early(self):
+        page = _FakeLoadPage([RM_PLAIN_HTML, RM_PLAIN_HTML, RM_DETAIL_HTML])
+        html, _title, _status, _saw = self._load(page, budget_s=60)
+        self.assertIn("__NEXT_DATA__", html)
+        # 3 poll reads (real on the 3rd) + 1 final read.
+        self.assertEqual(page.content_calls, 4)
+
+    def test_challenge_page_sets_saw_challenge(self):
+        page = _FakeLoadPage([RM_CHALLENGE_HTML])
+        _html, _title, _status, saw = self._load(page, budget_s=0.5)
+        self.assertTrue(saw)
+
+    def test_detail_real_check_honoured_via_is_real(self):
+        # A detail page with price + title but NO __NEXT_DATA__:
+        # the strict check would poll the whole budget; the
+        # detail check accepts it on the first read.
+        priced = ("<html><body><span>£550,000</span></body></html>")
+        page = _FakeLoadPage(
+            [priced],
+            title="3 bed house for sale in London | Rightmove")
+        html, _t, _s, _saw = self._load(
+            page, budget_s=60, is_real=_is_real_detail_page)
+        self.assertEqual(html, priced)
+        self.assertEqual(page.content_calls, 2)  # 1 poll + final read
+        strict = _FakeLoadPage(
+            [priced],
+            title="3 bed house for sale in London | Rightmove")
+        self._load(strict, budget_s=0.5)
+        self.assertGreater(strict.content_calls, 2)
+
+
+class TestDetailEvidenceSuffixRound8(unittest.TestCase):
+    def test_suffix_carries_status_title_length_and_flag(self):
+        suffix = _detail_evidence_suffix(
+            200, "Please verify you are a human",
+            RM_CHALLENGE_HTML, True)
+        self.assertEqual(
+            suffix,
+            "(HTTP 200, title 'Please verify you are a human', "
+            f"html_len={len(RM_CHALLENGE_HTML)}, saw_challenge=true)")
+
+    def test_suffix_tolerates_missing_values(self):
+        suffix = _detail_evidence_suffix(None, None, "", False)
+        self.assertIn("HTTP None", suffix)
+        self.assertIn("html_len=0", suffix)
+        self.assertIn("saw_challenge=false", suffix)
+
+
+def _round8_items(n):
+    out = []
+    for i in range(n):
+        prop = {**RM_PROP_A, "id": 10000000 + i,
+                "propertyUrl": f"/properties/{10000000 + i}"}
+        out.append(normalize_property(prop))
+    return out
+
+
+class TestEnrichDetailsAndPushRound8(unittest.TestCase):
+    """Round 8 (a)+(c): challenge split out of load_failed with
+    evidence on the line; streaming push — every item is pushed
+    right after its detail attempt, and a stage-budget exhaustion
+    or a platform kill never loses rows already pushed."""
+
+    def _run(self, items, load_detail, **kwargs):
+        pushed: list[dict] = []
+        logs: list[str] = []
+
+        async def push(item):
+            pushed.append(item)
+
+        def log(msg):
+            logs.append(msg)
+
+        counts = asyncio.run(_enrich_details_and_push(
+            items, load_detail=load_detail, push=push, log=log, **kwargs))
+        return pushed, logs, counts
+
+    def test_real_detail_enriches_and_pushes(self):
+        async def load(item):
+            return (RM_DETAIL_HTML, "3 bed flat | Rightmove", 200, False)
+
+        pushed, logs, counts = self._run(_round8_items(1), load)
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(len(pushed[0]["priceHistory"]), 2)
+        self.assertEqual(pushed[0]["originalPrice"], 600000)
+        self.assertEqual(counts["attempted"], 1)
+        self.assertEqual(counts["loaded"], 1)
+        self.assertEqual(counts["with_history"], 1)
+        self.assertIn("detail_history_ok", "\n".join(logs))
+        self.assertIn(
+            "details: 1 attempted, 1 loaded, 1 with priceHistory>0",
+            logs[-1])
+
+    def test_challenge_page_counts_challenged_with_evidence(self):
+        async def load(item):
+            return (RM_CHALLENGE_HTML,
+                    "Please verify you are a human", 200, True)
+
+        pushed, logs, counts = self._run(_round8_items(1), load)
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(pushed[0]["priceHistory"], [])  # list data kept
+        self.assertEqual(counts["challenged"], 1)
+        self.assertEqual(counts["failed"], 0)
+        self.assertEqual(counts["no_next_data"], 0)
+        joined = "\n".join(logs)
+        self.assertIn("detail_challenge", joined)
+        self.assertIn("(challenge page, keeping list data)", joined)
+        self.assertIn("HTTP 200", joined)
+        self.assertIn("title 'Please verify you are a human'", joined)
+        self.assertIn(f"html_len={len(RM_CHALLENGE_HTML)}", joined)
+        self.assertIn("saw_challenge=true", joined)
+        self.assertIn("1 challenged, 0 failed to load", logs[-1])
+
+    def test_plain_page_without_next_data_counts_no_next_data(self):
+        async def load(item):
+            return (RM_PLAIN_HTML, "Something else", 200, False)
+
+        pushed, logs, counts = self._run(_round8_items(1), load)
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(counts["no_next_data"], 1)
+        self.assertEqual(counts["failed"], 0)
+        self.assertEqual(counts["challenged"], 0)
+        joined = "\n".join(logs)
+        self.assertIn("detail_no_next_data", joined)
+        self.assertIn("page loaded but no __NEXT_DATA__", joined)
+        self.assertIn("HTTP 200", joined)
+        self.assertIn("saw_challenge=false", joined)
+
+    def test_load_exception_counts_failed_and_still_pushes(self):
+        async def load(item):
+            raise RuntimeError("boom")
+
+        pushed, logs, counts = self._run(_round8_items(1), load)
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(counts["failed"], 1)
+        self.assertIn("boom", "\n".join(logs))
+        self.assertIn("detail_load_failed", "\n".join(logs))
+
+    def test_per_detail_timeout_counts_failed_and_still_pushes(self):
+        # The 0.0.7 shape, shrunk: a load that never returns must
+        # be cut by the hard backstop, not hang the run.
+        import time
+
+        async def load(item):
+            await asyncio.sleep(3600)
+
+        start = time.monotonic()
+        pushed, logs, counts = self._run(
+            _round8_items(1), load,
+            detail_timeout_s=0.05, hard_timeout_grace_s=0.05)
+        elapsed = time.monotonic() - start
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(counts["failed"], 1)
+        self.assertIn("detail timed out after 0.05s", "\n".join(logs))
+        self.assertLess(elapsed, 2.0)
+
+    def test_stage_budget_pushes_remaining_unenriched(self):
+        # Fake clock: each load advances it 100s; stage budget
+        # 210s from 1000 -> items 1-3 attempted (1000/1100/1200
+        # < 1210), item 4 hits the deadline and is pushed as-is.
+        clock = [1000.0]
+
+        def now():
+            return clock[0]
+
+        async def load(item):
+            clock[0] += 100
+            return (RM_DETAIL_HTML, "3 bed flat | Rightmove", 200, False)
+
+        items = _round8_items(4)
+        pushed, logs, counts = self._run(
+            items, load, stage_budget_s=210, now=now)
+        self.assertEqual([p["id"] for p in pushed],
+                         [it["id"] for it in items])
+        self.assertEqual(counts["attempted"], 3)
+        for item in pushed[:3]:
+            self.assertEqual(len(item["priceHistory"]), 2)
+        self.assertEqual(pushed[3]["priceHistory"], [])  # unenriched
+        self.assertIn("stage budget exhausted", "\n".join(logs))
+        self.assertIn("remaining 1 listing(s) without details",
+                      "\n".join(logs))
+
+    def test_platform_kill_propagates_but_earlier_rows_survive(self):
+        # Simulates the 0.0.7 kill: CancelledError on the 2nd
+        # item must propagate (not be swallowed as "failed") while
+        # the 1st item — already pushed — stays pushed.
+        calls: list[str] = []
+
+        async def load(item):
+            calls.append(item["id"])
+            if len(calls) == 2:
+                raise asyncio.CancelledError()
+            return (RM_DETAIL_HTML, "3 bed flat | Rightmove", 200, False)
+
+        pushed: list[dict] = []
+        logs: list[str] = []
+
+        async def push(item):
+            pushed.append(item)
+
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(_enrich_details_and_push(
+                _round8_items(3), load_detail=load,
+                push=push, log=logs.append))
+        self.assertEqual([p["id"] for p in pushed], ["10000000"])
+
+    def test_item_without_url_pushed_without_load_call(self):
+        calls: list[str] = []
+
+        async def load(item):
+            calls.append(item["id"])
+            return (RM_DETAIL_HTML, "t", 200, False)
+
+        item = normalize_property({"id": 5, "displayAddress": "No URL"})
+        item["listingUrl"] = None  # normalize builds one from the id
+        self.assertIsNone(item["listingUrl"])
+        pushed, _logs, counts = self._run([item], load)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(counts["attempted"], 0)
+
+    def test_mixed_summary_line(self):
+        async def load(item):
+            if item["id"] == "10000000":
+                return (RM_DETAIL_HTML, "t", 200, False)
+            return (RM_CHALLENGE_HTML, "Please verify", 200, True)
+
+        _pushed, logs, counts = self._run(_round8_items(2), load)
+        self.assertEqual(
+            logs[-1],
+            "details: 2 attempted, 1 loaded, 1 with priceHistory>0, "
+            "0 loaded but no history on page, "
+            "0 history present but unparsed, "
+            "0 loaded but no __NEXT_DATA__, "
+            "1 challenged, 0 failed to load")
+        self.assertEqual(counts["loaded"], 1)
+        self.assertEqual(counts["challenged"], 1)
 
 
 if __name__ == "__main__":
