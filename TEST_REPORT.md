@@ -253,6 +253,7 @@ pass `locationIdentifier` directly (e.g. `REGION^87490` for London).
 (`/tmp/rea-probe-venv`, md5-verified copies) — 79 carried over + 12 new
 (10 in `TestKnownLocationIdentifiers`, 2 in `TestInputSchemaRound3`).
 `npx -y apify-cli validate-schema` on AWS: input valid, output valid.
+Pushed to GitHub as 9e886d2 (HEAD verified via `git ls-remote`).
 New coverage: map lookup for the 3 confirmed cities (+ case /
 punctuation variants), unknown cities return None, London / Bristol /
 Camden Town resolve with a fake page whose every network call raises
