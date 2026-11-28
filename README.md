@@ -1,10 +1,12 @@
 # Rightmove Property Monitor — New Listings & Price Drop Alerts
 
-> **当前阶段：完整版开发完成（工作流 stages 0–6）。** 本地 + AWS 单测全过，
-> schema 有效。尚未上 Console：无构建、无发布、无定价、无平台试跑。
-> GitHub 库尚未建（用户以后建），代码只在本地
-> `~/workspace/apify/rightmove-property-monitor/` 与 AWS
-> `/home/muse/rightmove-property-monitor/`。
+> **当前状态（2026-11-28，验收通过）：已上 Console（heralded_variety，
+> Actor `oziyc6hE8fHyFJFxA`），14 个构建、29 次运行；构建 0.0.14 为
+> list-only 定稿。验收试跑 Run `UkufOtUfgHnOeB5tx`：5 行、53 秒、
+> $0.036，一次跑通；`priceHistory` 全为空数组、日志无详情页加载行，
+> 与 list-only 宣称完全一致。未发布、无商店页、未定价（发布与定价
+> 按用户要求本轮不管）。代码在 GitHub 私有库
+> `juntuoin/rightmove-property-monitor`。
 
 ## 这是什么（阶段 0：需求）
 
@@ -43,8 +45,12 @@ v0.1.0 不做。
 - 住宅代理失败时不用重建：输入 `apifyProxyGroups` 改成 `["UNBLOCKER"]`
   再跑，代码自动切 `geoip=False` + `ignore_https_errors` context
   （KW / #6 / #11 同款）。
-- 内存：跑的时候选 **2048 MB**（Camoufox 需要）；Run options 超时设
-  **900 秒**。
+- 内存：跑的时候选 **4096 MB**（验收试跑实测配置；Camoufox 需要，
+  2026-11-28 构建 0.0.14 的 Run `UkufOtUfgHnOeB5tx` 即以 4096 MB 跑
+  通，53 秒）；Run options 超时设 **300 秒**（同次实跑配置）。
+  注意 `.actor/actor.json` 里的默认值仍是 2048 MB——平台试跑的内存与
+  超时是每次运行的 Run options 设置，不是仓库默认值；实测内存峰值
+  ≤ 1.7 GB，2048 MB 也装得下，但以跑通的 4096 MB / 300 秒为准。
 
 ## 输入
 
@@ -131,6 +137,36 @@ priceHistory, soldPrice, description, scrapedAt
 - 翻页：`index` 参数，0 / 24 / 48 …；一页 < 24 条即末页；
   `resultCount` 若能读到也用于停页判断。
 
+## 怎么跑（How）
+
+一次运行 = 一个区域 + 一组筛选，返回当前在售房源列表：
+
+1. **填输入**：`location` 填区域名（如 `London`；14 个内置映射城市
+   直接解析，不走 typeahead），或直接填 `locationIdentifier`
+   （如 `REGION^87490`）。再加筛选：`propertyType`、`bedroomsMin`、
+   `priceMin` / `priceMax`、`sortBy`（`6` 最新、`10` 价升、`11` 价降，
+   映射未实页核实）、`maxItems`（默认 50，去重与筛选之后数）。
+   代理不用填：默认住宅组 GB 出口；住宅代理失败时把
+   `apifyProxyGroups` 改成 `["UNBLOCKER"]` 再跑。
+2. **跑**：Run options 选内存 **4096 MB**、超时 **300 秒**（验收试跑
+   实测配置）。最小验证规模：`maxItems` 5，London，约 1 分钟、
+   约 $0.04（验收试跑 Run `UkufOtUfgHnOeB5tx`：5 行、53 秒、$0.036）。
+3. **拿结果**：数据集 18 字段，`id` 第一列；每行是搜索页上的一条
+   房源，含价格、房型、卧室/浴室、链接与图片。`priceHistory` 恒为
+   `[]`、`originalPrice` 恒为 null——这是 list-only 定稿的正确表现，
+   不是失败：Rightmove 详情页没有任何价格历史数据源（第十二轮
+   定论，证据见 TEST_REPORT.md 第十一、十二轮），详情页根本不抓。
+   `description` / `soldPrice` / `tenure` / `sizeSqft` 只有搜索页
+   payload 里带才有值，通常为空。
+4. **增量与通知**：想只收新房源与变价，把 `onlyNew` 打开（默认关）：
+   命名 KV store `rightmove-property-state` 记 id → 上次价，新房源
+   与变价才推、价不变跳过；`resetState` 开一次即清空重记。通知配
+   `webhookUrl` / `slackWebhookUrl` / `telegramBotToken` +
+   `telegramChatId` 三选一或全配，跑完 POST 一次：webhook 发全量
+   字段，Telegram / Slack 只推 id / title / url / 状态四字段
+   （`— NEW` / `— Price changed`），超长自动拆多条。通知只在
+   `onlyNew` 有新/变价时发；各渠道独立，通知失败不影响主流程。
+
 ## 通知与增量（照搬 DBA / Guloggratis 模式）
 
 - `onlyNew` 开：命名 KV store `rightmove-property-state`，`seen-prices`
@@ -184,13 +220,17 @@ priceHistory, soldPrice, description, scrapedAt
 - 浏览器实路只能在平台跑（免费账号未开 Proxy external access，
   外部机器连不上 proxy.apify.com）。
 
-## Console（留待协调员，stages 7+，本任务不做）
+## Console（已上 Console，验收通过；发布与定价本轮不管）
 
-1. 用户建 GitHub 私有库后从 AWS 推本目录内容。
-2. Console（heralded_variety）从 Git 导入，自动构建第一时间改 Manual
-   builds，手动构建一次，内存 2048 MB，超时 900 秒。
+1. GitHub 私有库 `juntuoin/rightmove-property-monitor` 已建，代码从
+   AWS 推；Console（heralded_variety，Actor `oziyc6hE8fHyFJFxA`）
+   已从 Git 导入，自动构建已改 Manual builds。
+2. 手动构建一次；跑的时候 Run options 选内存 4096 MB、超时 300 秒
+   （验收试跑实测配置；`.actor/actor.json` 默认值仍是 2048 MB，
+   见“技术选型”）。
 3. 试跑输入用 `test-input.json`（London、2 卧、£300k–£600k、sortBy 6、
-   maxItems 10），只跑一次最小规模。
-4. 验收：数据集 10 行、id 首列无重复、价格逐条与原页面对照、
+   maxItems 5），只跑一次最小规模。验收试跑 Run `UkufOtUfgHnOeB5tx`
+   （构建 0.0.14）已通过：5 行、53 秒、$0.036。
+4. 验收：数据集 5 行、id 首列无重复、价格逐条与原页面对照、
    `priceHistory` 全空、`originalPrice` 全 null（预期内，第十二轮已
    定）、上面 6 项未核实逐项确认。

@@ -8,6 +8,50 @@ pushes go through AWS `git push`. No Console import, no build, no
 publish, no Monetization, no pricing, no paid platform trial run
 in this task.
 
+## Round 13 — docs-only: README banner + How section, memory/timeout alignment, icon + store Description (2026-11-28)
+
+**Trigger:** heralded 13-Actor acceptance report §6 P2 (Rightmove
+47/60, passed): the README banner still said "not yet on Console",
+there was no standalone How section, and the README's suggested
+2048 MB / 900 s did not match the acceptance run's 4096 MB / 300 s.
+
+**Changes (docs only — no code, no schema, no `src/` change):**
+- README banner rewritten to the real state: on Console
+  (heralded_variety, Actor `oziyc6hE8fHyFJFxA`), 14 builds, 29 runs,
+  build 0.0.14 is the list-only final; acceptance Run
+  `UkufOtUfgHnOeB5tx`: 5 rows, 53 s, $0.036, first try; `priceHistory`
+  all empty arrays, no detail-page load lines in the log — exactly
+  what list-only claims. Unpublished, no store page, no pricing
+  (publishing/pricing out of scope this round, per user).
+- New standalone "怎么跑（How）" section, one place for the whole
+  run: one area + filters in, what comes back, how `onlyNew` +
+  notifications are wired, and that `priceHistory` is always `[]`
+  under list-only (correct behaviour, not a failure).
+- Memory/timeout aligned to the verified run: **4096 MB / 300 s** in
+  both README spots (tech-choice bullet + Console section) and in
+  "Next steps" below. `.actor/actor.json` `memoryMbytes` stays 2048
+  (repo default — the trial memory/timeout were per-run Console
+  settings, same note as Round 7; measured peaks ≤ 1.7 GB fit in
+  2048, but the runbook-verified config is 4096/300, so that is what
+  the README now says to use).
+- Console section updated: GitHub repo exists and is already
+  imported; trial input is `maxItems` 5; the acceptance run is
+  recorded with its Run ID.
+- New `icon.png` (repo root, 512×512 PNG, drawn with PIL: green
+  background, white house, gold key — a picture, not a letter, since
+  the Console default is already a letter) and `DISPLAY_INFO.md`
+  (English store Description, 259/300 chars, for manual paste in
+  Console → Publishing → Display information). Known limits, stated
+  in the file: `actor.json`'s `description` does not sync to the
+  store, and whether a Console build picks up a repo-root `icon.png`
+  is unverified (Jobindex uses the same convention, also
+  unverified) — Console-side icon/Description effect is for the
+  coordinator to verify after the next build, not claimed here.
+
+**Tests:** no code changed, full suite re-run to confirm no
+regression — **107 passed, 30 subtests passed**, identical locally
+(`/tmp/rm-venv`, pytest) and on AWS (`/tmp/rea-probe-venv`).
+
 ## Round 12 — list-only: detail stage deleted (2026-11-28, user decided)
 
 **The verdict (round-11 make-up run, build 0.0.13, Run
@@ -393,7 +437,9 @@ passthrough never touches the network.**
   `geoip=False` + `ignore_https_errors` context on Unblocker.
 - Camoufox memory: `memoryMbytes: 2048` in `.actor/actor.json`
   (also set 2048 MB in Run options at trial time — the Run-options
-  setting is what the probe runbook used).
+  setting is what the probe runbook used). 2026-11-28 update
+  (Round 13): the verified Run options are now 4096 MB / 300 s
+  (acceptance Run `UkufOtUfgHnOeB5tx`); the repo default stays 2048.
 - No `Actor.charge` call and no `pay_per_event.json`: pricing is NOT
   decided (workflow stage 11, out of scope for stages 0–6).
 
@@ -402,7 +448,8 @@ passthrough never touches the network.**
 1. User creates the private GitHub repo; push from AWS.
 2. Console (heralded_variety — lupine is capped until Dec 2): import
    from Git, auto-build OFF (Manual builds) immediately, manual build
-   once, memory 2048 MB, run timeout 900 s.
+   once, memory 4096 MB, run timeout 300 s (acceptance-run verified
+   config, 2026-11-28; was 2048 MB / 900 s before Round 13).
 3. Trial run with `test-input.json` (London, 2 beds, £300k–£600k,
    sortBy 6, maxItems 10, details on), once only, smallest scale.
    **Re-trial after the 2026-11-28 typeahead fix: rebuild from the
