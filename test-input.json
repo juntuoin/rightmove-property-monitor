@@ -1,0 +1,1 @@
+{"bedroomsMin":2,"fetchDetails":true,"location":"London","maxItems":10,"onlyNew":false,"pollSeconds":90,"priceMax":600000,"priceMin":300000,"propertyType":"","proxyConfiguration":{"apifyProxyCountry":"GB","apifyProxyGroups":["RESIDENTIAL"],"useApifyProxy":true},"resetState":false,"sortBy":"6"}

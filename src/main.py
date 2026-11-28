@@ -1,0 +1,1476 @@
+"""Rightmove Property Monitor — Apify Actor (Python + Camoufox).
+
+Business problem (workflow stage 0)
+------------------------------------
+UK home buyers / property investors watching a target area have to
+re-open Rightmove search pages by hand, copy prices into a sheet and
+notice — days late, if at all — when a listing's asking price drops.
+This Actor is a *listing-price & price-drop monitor* for Rightmove,
+not a "can scrape Rightmove" crawler:
+
+* give it an area (e.g. London) and filters, it returns the current
+  for-sale listings with price, type, rooms, size, tenure and links;
+* with ``fetchDetails`` on, each listing also carries its price-change
+  history and full description from the detail page;
+* with ``onlyNew`` on, it remembers id -> last price in a named
+  Key-Value Store and pushes only new listings and price changes to
+  webhook / Slack / Telegram — a price drop is the alert, not the
+  whole list again.
+
+Suggested store name: "Rightmove Property Price Monitor — New
+Listings & Price Drop Alerts".
+
+Tech selection (workflow stage 1 / tech-selection chapter)
+----------------------------------------------------------
+Probed live 2026-11-27/28 (probe repo
+``~/workspace/apify/housing-probe-rightmove/``):
+
+* Pure HTTP from a datacenter egress: search page AND the frontend
+  search API ``/api/_search`` both return 403 / 425 B, three times,
+  with and without full browser headers. The block page is a generic
+  Varnish 403 (``Error 54113``), no vendor fingerprint, no JS
+  challenge — the edge refuses outright. Pure HTTP is out.
+* Camoufox + Apify Proxy RESIDENTIAL, GB exit, one fixed proxy
+  session: platform trial ``yzivbgQvpuXWTF9kf`` (build 0.0.2)
+  ``passed_waf=true``, HTTP 200, no challenge, 1.4 MB page,
+  ``__NEXT_DATA__`` present. Residential route VERIFIED.
+* Data location (verified by the 2026-11-28 diagnosis, not by
+  guessing): the whole result list is embedded in the search page's
+  ``__NEXT_DATA__`` JSON at
+  ``props.pageProps.searchResults.properties`` — 24 listings per
+  page. Do NOT call ``/api/_search`` directly (edge-blocked) and do
+  NOT judge the page by literal substring counts: ``"propertyData"``
+  is not a string Rightmove emits on a search page and ``"soldPrice"``
+  belongs to the Land Registry sold-prices feature on detail pages —
+  both read 0 on a perfectly real page.
+* One page counted 25 listings instead of the expected 24 — most
+  likely one promoted / featured listing. The full Actor therefore
+  de-duplicates every page by property id, and ``maxItems`` counts
+  AFTER de-duplication and filtering.
+* Unblocker fallback needs no rebuild: change ``apifyProxyGroups``
+  to ``["UNBLOCKER"]`` in the run input; the code switches to
+  ``geoip=False`` + an ``ignore_https_errors`` context automatically
+  (same pattern as Keller Williams / #6 / #11, verified 2026-11-27).
+
+What is NOT verified yet (platform trial must confirm)
+------------------------------------------------------
+* The ``resultCount`` field name/position: the probe trial returned
+  ``next_data_result_count = null`` — ``searchResults.resultCount``
+  was not found. This Actor tries a candidate list
+  (``resultCount``, ``totalResults``, ``resultsCount``, ``count``,
+  ``numberOfProperties``, ``totalCount``) and reports whichever is
+  present; if none is present the count is ``None`` and pagination
+  falls back to "stop when a page returns < 24 listings". The real
+  field name is still UNVERIFIED — see ``find_result_count``.
+* ``sortType`` values: the task brief's commonly cited mapping is
+  6 = newest, 10 = price ascending, 11 = price descending. NOT
+  verified against a real page — the trial must check the URL the
+  site actually emits when sorting in the browser.
+* ``propertyTypes`` URL values (detached / semi-detached / terraced /
+  flat / bungalow / land / park-home) and the ``minPrice`` /
+  ``maxPrice`` / ``minBedrooms`` parameter names: same status —
+  plausible from Rightmove's public search URLs, NOT verified.
+  Server-side filters are therefore treated as a hint only; the
+  Actor ALWAYS re-applies price / bedroom / type filtering
+  client-side after fetching, so a wrong server parameter can cost
+  coverage but cannot corrupt the output.
+* Detail-page ``__NEXT_DATA__`` shape (price history, sold price,
+  tenure, floor area): no real detail page has ever been fetched.
+  ``parse_detail_next_data`` tries several candidate key paths and
+  returns empty/None when absent — detail fields are best-effort and
+  the README says so. The trial must confirm the real keys.
+* The location typeahead endpoint
+  (``/typeahead/uknostreet/<query>.json``): widely used against
+  Rightmove, NOT verified from this environment. If it fails, the
+  Actor raises a clear error telling the buyer to pass a
+  ``locationIdentifier`` (e.g. ``REGION^87490``) directly.
+
+Scope note: this Actor covers property FOR SALE only (channel BUY).
+Rentals are a different search (different URL, weekly prices) and are
+deliberately out of scope for v0.1.0.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import logging
+import os
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from urllib.parse import quote, urlencode, urlparse
+
+import requests
+from apify import Actor
+
+LOGGER = logging.getLogger("rightmove-property-monitor")
+
+BASE = "https://www.rightmove.co.uk"
+SEARCH_PATH = "/property-for-sale/find.html"
+TYPEAHEAD_URL = BASE + "/typeahead/uknostreet/{query}.json"
+PAGE_SIZE = 24  # Rightmove search pages carry 24 listings
+
+POLL_SECONDS_DEFAULT = 90
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+NOTIFICATION_TIMEOUT_S = 30
+TELEGRAM_MAX_CHARS = 4096
+SLACK_MAX_CHARS = 40000
+NOTIFICATION_CHUNK_DELAY_S = 1.0
+STATE_STORE_NAME = "rightmove-property-state"
+
+# sortType values as cited in the task brief (6 = newest,
+# 10 = price ascending, 11 = price descending). UNVERIFIED against a
+# real page — see the module docstring. The values are passed through
+# verbatim; sorting is also re-applied client-side where possible.
+SORT_TYPES = {"": "", "6": "6", "10": "10", "11": "11"}
+
+# propertyTypes URL values, same verification status as sortType.
+PROPERTY_TYPES = {
+    "": "",
+    "detached": "detached",
+    "semi-detached": "semi-detached",
+    "terraced": "terraced",
+    "flat": "flat",
+    "bungalow": "bungalow",
+    "land": "land",
+    "park-home": "park-home",
+}
+
+# Candidate keys for the total-result count inside searchResults.
+# resultCount was NOT found on the probe trial page, so every
+# plausible sibling name is tried in order. First int wins.
+RESULT_COUNT_KEYS = (
+    "resultCount",
+    "totalResults",
+    "resultsCount",
+    "count",
+    "numberOfProperties",
+    "totalCount",
+)
+
+# A raw locationIdentifier looks like REGION^87490, POSTCODE^1234567,
+# STATION^1234, OUTCODE^... — an uppercase token, a caret, an id.
+LOCATION_IDENTIFIER_RE = re.compile(r"^[A-Z]+\^[A-Za-z0-9\-]+$")
+
+GBP_RE = re.compile(r"[\d,]+")
+
+
+# ---------------------------------------------------------------------------
+# Proxy / browser launch (copied from the verified probe, unchanged)
+# ---------------------------------------------------------------------------
+
+def apply_proxy_defaults(proxy_cfg: dict) -> dict:
+    """Fill in the proxy defaults the Console schema provides.
+
+    Default is Apify Proxy, RESIDENTIAL group, GB exit (Rightmove is
+    a UK site; GB residential exit is the natural match). Unblocker
+    group is never pinned to a country (it manages the exit identity
+    itself). A caller-supplied value is never replaced.
+    """
+    if "useApifyProxy" not in proxy_cfg:
+        proxy_cfg["useApifyProxy"] = True
+    if proxy_cfg.get("useApifyProxy", True) and not proxy_cfg.get("proxyUrls"):
+        proxy_cfg.setdefault("apifyProxyGroups", ["RESIDENTIAL"])
+        groups = [str(g).upper() for g in (proxy_cfg.get("apifyProxyGroups") or [])]
+        if "UNBLOCKER" not in groups:
+            proxy_cfg.setdefault("apifyProxyCountry", "GB")
+    return proxy_cfg
+
+
+def _is_unblocker_proxy(proxy: str | None) -> bool:
+    """True when a proxy URL's username names the UNBLOCKER group."""
+    if not proxy:
+        return False
+    parsed = urlparse(proxy)
+    username = (parsed.username or "").upper()
+    return "UNBLOCKER" in username
+
+
+def _camoufox_launch_kwargs(proxy: str | None) -> dict:
+    """Boat24 launch kwargs: virtual headless, geoip, humanize, no
+    canvas noise. geoip is False on Unblocker (its TLS-terminating
+    proxy re-signs with its own CA, so the launch-time geo-IP check
+    dies with SSLError and the browser never starts)."""
+    launch_kwargs: dict = {
+        "headless": "virtual",
+        "geoip": not _is_unblocker_proxy(proxy),
+        "humanize": True,
+        "canvas_noise": False,
+    }
+    if proxy:
+        parsed = urlparse(proxy)
+        server = f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"
+        launch_kwargs["proxy"] = {"server": server}
+        if parsed.username:
+            launch_kwargs["proxy"]["username"] = parsed.username
+        if parsed.password:
+            launch_kwargs["proxy"]["password"] = parsed.password
+    return launch_kwargs
+
+
+def _challenge_present(html_text: str, title: str | None) -> bool:
+    """Challenge/captcha markers in the final page (case-insensitive).
+
+    Rightmove's edge refusal carries no vendor fingerprint, so the
+    marker set is the generic one plus its own error code:
+    "error 54113" (Varnish 403 page seen in the 2026-11-27 probe).
+    """
+    low = html_text.lower()
+    keys = ["just a moment", "attention required", "access denied",
+            "captcha", "please verify", "error 54113"]
+    if any(k in low for k in keys):
+        return True
+    return "just a moment" in (title or "").lower()
+
+
+async def _open_page(browser, proxy: str | None):
+    """Open a page on the browser (or a fresh context for Unblocker).
+
+    Returns (page, context_or_None); the caller closes the context.
+    On the Unblocker tier pages load on a context that ignores HTTPS
+    errors (Firefox rejects the Unblocker's re-signed certificate
+    with SEC_ERROR_UNKNOWN_ISSUER otherwise).
+    """
+    if _is_unblocker_proxy(proxy):
+        try:
+            context = await browser.new_context(ignore_https_errors=True)
+            return await context.new_page(), context
+        except Exception:
+            pass
+    return await browser.new_page(), None
+
+
+async def resolve_proxy_configuration(proxy_cfg: dict):
+    """Return the Apify ProxyConfiguration for the run, or None.
+
+    Only Apify Proxy mode returns a configuration: custom
+    ``proxyUrls`` bypass the SDK and ``useApifyProxy`` false means
+    no proxy. Locally there is no Apify Proxy — the SDK call then
+    raises and we simply continue without a proxy instead of failing.
+    """
+    if proxy_cfg.get("proxyUrls"):
+        return None
+    if not proxy_cfg.get("useApifyProxy", True):
+        return None
+    try:
+        return await Actor.create_proxy_configuration(
+            actor_proxy_input=proxy_cfg
+        )
+    except Exception as exc:  # noqa: BLE001 - no proxy locally is fine
+        Actor.log.info("Apify Proxy unavailable, continuing without proxy: %s", exc)
+        return None
+
+
+async def resolve_attempt_proxy_url(proxy_configuration, session_id: str | None = None):
+    """Apify Proxy URL for one attempt, pinned to a session."""
+    try:
+        return await proxy_configuration.new_url(
+            session_id=session_id or uuid.uuid4().hex
+        )
+    except Exception as exc:  # noqa: BLE001 - a failed resolve must not kill the run
+        Actor.log.info("Apify Proxy URL unavailable for this attempt: %s", exc)
+        try:
+            return await proxy_configuration.new_url()
+        except Exception as exc2:  # noqa: BLE001 - no proxy at all then
+            Actor.log.info("Apify Proxy URL unavailable without session too: %s", exc2)
+            return None
+
+
+# ---------------------------------------------------------------------------
+# __NEXT_DATA__ parsing (probe code, extended from counts to records)
+# ---------------------------------------------------------------------------
+
+_NEXT_DATA_RE = re.compile(
+    r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S
+)
+
+
+def _extract_next_data(html_text: str):
+    """Parsed __NEXT_DATA__ JSON dict, or None."""
+    match = _NEXT_DATA_RE.search(html_text)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(1))
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _search_results_in_next_data(data):
+    """The searchResults dict inside parsed __NEXT_DATA__, or None."""
+    if not isinstance(data, dict):
+        return None
+    node = data.get("props", {})
+    if isinstance(node, dict):
+        node = node.get("pageProps", {})
+    if isinstance(node, dict):
+        node = node.get("searchResults", {})
+    return node if isinstance(node, dict) else None
+
+
+def _find_properties_lists(data) -> list:
+    """Every ``"properties"`` list in the parsed __NEXT_DATA__.
+
+    Primary path is ``props.pageProps.searchResults.properties``;
+    the recursive walk guards against Rightmove renaming the wrapper
+    while keeping the array.
+    """
+    found: list = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "properties" and isinstance(value, list):
+                    found.append(value)
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(data)
+    return found
+
+
+def find_result_count(search_results) -> int | None:
+    """Total-result count from searchResults, or None.
+
+    ``resultCount`` was NOT found on the probe trial page
+    (``next_data_result_count`` came back null), so every plausible
+    sibling key is tried in order; the first real int wins. A bool is
+    never a count. None means "unknown — paginate until a short
+    page", not "zero results".
+    """
+    if not isinstance(search_results, dict):
+        return None
+    for key in RESULT_COUNT_KEYS:
+        value = search_results.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def extract_search_listings(html_text: str) -> tuple[list[dict], int | None, bool]:
+    """(raw property dicts, result_count_or_None, next_data_parse_ok).
+
+    Returns ([], None, False) when __NEXT_DATA__ is missing or does
+    not parse. An empty properties list with a parsed tag is a real
+    zero-result search, not an error (parse_ok True, [] returned).
+    """
+    data = _extract_next_data(html_text)
+    if data is None:
+        return [], None, False
+    search_results = _search_results_in_next_data(data)
+    result_count = find_result_count(search_results)
+    properties = None
+    if search_results is not None:
+        properties = search_results.get("properties")
+    if isinstance(properties, list):
+        return [p for p in properties if isinstance(p, dict)], result_count, True
+    for candidate in _find_properties_lists(data):
+        if candidate and all(isinstance(x, dict) for x in candidate):
+            return list(candidate), result_count, True
+    return [], result_count, True
+
+
+def _is_real_page(html_text: str, title: str | None) -> bool:
+    """Real-data signal: __NEXT_DATA__ present, or propertyCard markup."""
+    return "__NEXT_DATA__" in html_text or "propertyCard" in html_text
+
+
+# ---------------------------------------------------------------------------
+# Price parsing
+# ---------------------------------------------------------------------------
+
+def parse_gbp_amount(raw) -> int | None:
+    """'£550,000' / '550000' / 550000 -> 550000. 'POA' / None -> None.
+
+    Rightmove shows sale prices with a comma thousands separator
+    (``£550,000``); the separator is stripped, never read as a
+    decimal point. 'Price on application' / 'POA' / 'Guide price'
+    text with no digits returns None.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return int(raw)
+    text = str(raw)
+    match = GBP_RE.search(text)
+    if not match:
+        return None
+    try:
+        return int(match.group(0).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def price_of_listing(raw: dict) -> tuple[int | None, str | None]:
+    """(amount, display_text) from a search-result property dict.
+
+    Rightmove ships ``price: {"amount": 550000, "displayPrices":
+    [{"displayPrice": "£550,000", ...}]}``; older/flatter shapes may
+    carry ``price`` as a bare number or a ``"£..."`` string, or a
+    top-level ``displayPrice``. Amount wins; display text is the
+    site's own string when present, else a rebuilt ``£550,000``.
+    """
+    price = raw.get("price")
+    amount = None
+    display = None
+    if isinstance(price, dict):
+        amount = parse_gbp_amount(price.get("amount"))
+        display_prices = price.get("displayPrices") or []
+        if display_prices and isinstance(display_prices[0], dict):
+            display = display_prices[0].get("displayPrice")
+        if display is None:
+            display = price.get("displayPrice")
+    elif price is not None:
+        amount = parse_gbp_amount(price)
+        display = str(price) if isinstance(price, str) else None
+    if amount is None:
+        amount = parse_gbp_amount(raw.get("displayPrice"))
+    if display is None:
+        display = raw.get("displayPrice")
+    if amount is not None and display is None:
+        display = f"£{amount:,}"
+    return amount, display
+
+
+def _first_int(*values) -> int | None:
+    for value in values:
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            return int(value)
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+    return None
+
+
+def _first_str(*values) -> str | None:
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _nested_get(node, *path):
+    """node[a][b][c] with dict/list tolerance; None when absent."""
+    cur = node
+    for key in path:
+        if isinstance(cur, dict):
+            cur = cur.get(key)
+        elif isinstance(cur, list) and isinstance(key, int) and 0 <= key < len(cur):
+            cur = cur[key]
+        else:
+            return None
+        if cur is None:
+            return None
+    return cur
+
+
+# ---------------------------------------------------------------------------
+# Listing normalisation (field order is the output contract)
+# ---------------------------------------------------------------------------
+
+def normalize_property(raw: dict, search_url: str | None = None) -> dict:
+    """Map one __NEXT_DATA__ property object to the output record.
+
+    Field order (workflow stage 1: identifiers -> price -> house ->
+    links -> transaction background; paired fields stay together):
+    id, title, price, currency, originalPrice, propertyType,
+    bedrooms, bathrooms, sizeSqft, tenure, location, listingUrl,
+    imageUrl, images, priceHistory, soldPrice, description, scrapedAt.
+
+    ``title`` is the display address — that is what Rightmove shows
+    as the card heading; there is no separate title field on the site.
+    ``originalPrice`` / ``priceHistory`` / ``soldPrice`` /
+    ``description`` / ``tenure`` / ``sizeSqft`` are list-level None /
+    [] unless the search payload already carries them; ``fetchDetails``
+    fills them from the detail page (see ``enrich_from_detail``).
+    ``currency`` is always GBP: this Actor covers UK for-sale only.
+    """
+    prop_id = raw.get("id")
+    listing_id = str(prop_id) if prop_id is not None else ""
+    price, _display = price_of_listing(raw)
+    address = _first_str(
+        raw.get("displayAddress"), raw.get("address"), raw.get("display_address")
+    )
+    property_url = _first_str(raw.get("propertyUrl"), raw.get("property_url"))
+    listing_url = None
+    if property_url:
+        listing_url = property_url if property_url.startswith("http") else BASE + property_url
+    elif listing_id:
+        listing_url = f"{BASE}/properties/{listing_id}"
+    images = _image_urls(raw)
+    history = normalize_price_history(
+        raw.get("priceHistory") or raw.get("priceChanges") or []
+    )
+    original = original_price_from_history(history, price)
+    return {
+        "id": listing_id,
+        "title": address,
+        "price": price,
+        "currency": "GBP",
+        "originalPrice": original,
+        "propertyType": _first_str(
+            raw.get("propertyType"), raw.get("propertySubType")
+        ),
+        "bedrooms": _first_int(raw.get("bedrooms"), raw.get("bedroomCount")),
+        "bathrooms": _first_int(raw.get("bathrooms"), raw.get("bathroomCount")),
+        "sizeSqft": _size_sqft(raw),
+        "tenure": _first_str(
+            raw.get("tenure"),
+            _nested_get(raw, "tenure", "tenureType"),
+        ),
+        "location": address,
+        "listingUrl": listing_url,
+        "imageUrl": images[0] if images else None,
+        "images": images,
+        "priceHistory": history,
+        "soldPrice": parse_gbp_amount(
+            raw.get("soldPrice")
+            or _nested_get(raw, "soldPrice", "amount")
+        ),
+        "description": _first_str(raw.get("summary"), raw.get("description")),
+        "scrapedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+
+def _image_urls(raw: dict) -> list[str]:
+    """Image URLs from the listing object, in site order, de-duplicated.
+
+    Rightmove ships ``images: [{"srcUrl": ...}]``; a flat
+    ``imageUrl`` / ``mainImageSrc`` string is the fallback.
+    """
+    urls: list[str] = []
+    images = raw.get("images")
+    if isinstance(images, list):
+        for img in images:
+            if isinstance(img, dict):
+                url = _first_str(img.get("srcUrl"), img.get("url"), img.get("src"))
+            elif isinstance(img, str):
+                url = img.strip() or None
+            else:
+                url = None
+            if url and url not in urls:
+                urls.append(url)
+    for key in ("imageUrl", "mainImageSrc", "thumbnailUrl"):
+        url = _first_str(raw.get(key))
+        if url and url not in urls:
+            urls.append(url)
+    return urls
+
+
+def _size_sqft(raw: dict) -> int | None:
+    """Floor area in sq ft, or None.
+
+    Candidate keys (detail-page shape unverified — see module
+    docstring): ``size`` dict with minimumSize/maximumSize,
+    ``floorArea`` / ``sizeSqft`` / ``areaSqFt``. Prefers the largest
+    stated size when a range is given.
+    """
+    size = raw.get("size")
+    if isinstance(size, dict):
+        value = _first_int(
+            size.get("maximumSize"), size.get("maxSize"),
+            size.get("minimumSize"), size.get("minSize"),
+            size.get("size"), size.get("area"),
+        )
+        if value is not None:
+            return value
+    return _first_int(
+        raw.get("sizeSqft"), raw.get("floorArea"), raw.get("areaSqFt"),
+        raw.get("size"),
+    )
+
+
+def normalize_price_history(raw) -> list[dict]:
+    """Price-change history -> [{"date", "price", "label"}].
+
+    Accepts a list of dicts (each with some date + some price key) or
+    a dict wrapping such a list under ``history`` / ``changes`` /
+    ``entries``. Entries without a parseable price are dropped;
+    entries without a date keep date None. Unknown keys are ignored —
+    history entries are non-fixed per listing.
+    """
+    entries: list = []
+    if isinstance(raw, list):
+        entries = raw
+    elif isinstance(raw, dict):
+        for key in ("history", "changes", "entries", "priceHistory"):
+            if isinstance(raw.get(key), list):
+                entries = raw[key]
+                break
+    out: list[dict] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        price = parse_gbp_amount(
+            entry.get("price") or entry.get("amount")
+            or entry.get("newPrice") or entry.get("value")
+        )
+        if price is None:
+            continue
+        date = _first_str(
+            entry.get("date"), entry.get("changedDate"),
+            entry.get("effectiveDate"), entry.get("timestamp"),
+        )
+        label = _first_str(
+            entry.get("label"), entry.get("changeType"),
+            entry.get("description"), entry.get("type"),
+        )
+        out.append({"date": date, "price": price, "label": label})
+    return out
+
+
+def original_price_from_history(history: list[dict], current_price: int | None) -> int | None:
+    """First listed price when the price has dropped, else None.
+
+    The earliest history entry is the first asking price; if it is
+    above the current price the listing has been reduced and the
+    earliest price is the originalPrice. Without history (or without
+    a drop) there is nothing to report — None, not the current price.
+    """
+    if not history:
+        return None
+    first = history[0].get("price")
+    if first is None:
+        return None
+    if current_price is not None and first > current_price:
+        return first
+    return None
+
+
+def dedupe_items(items: list[dict]) -> list[dict]:
+    """De-duplicate by id, keeping the first occurrence.
+
+    The probe trial counted 25 listings on a 24-per-page search page
+    — most likely one promoted / featured listing. De-dup by id means
+    a promoted repeat is never reported as a new property; an id-less
+    record (should not happen) is kept, since dropping it would hide
+    a real listing.
+    """
+    seen: set[str] = set()
+    out: list[dict] = []
+    for item in items:
+        item_id = item.get("id")
+        if item_id in (None, ""):
+            out.append(item)
+            continue
+        if item_id in seen:
+            continue
+        seen.add(item_id)
+        out.append(item)
+    return out
+
+
+def passes_filters(item: dict, actor_input: dict) -> bool:
+    """Client-side filters, applied AFTER fetching (workflow stage 2).
+
+    Server-side URL parameters are a hint only (their exact names are
+    unverified — see module docstring), so the Actor re-checks price,
+    bedrooms and property type on the parsed record. ``maxItems``
+    counts AFTER this filtering. Listings with no price are kept when
+    a price bound is set (a missing price is not proof it is out of
+    range); listings with no bedroom count are kept when a bedroom
+    minimum is set, for the same reason.
+    """
+    price = item.get("price")
+    if price is not None:
+        if actor_input.get("priceMin") is not None and price < actor_input["priceMin"]:
+            return False
+        if actor_input.get("priceMax") is not None and price > actor_input["priceMax"]:
+            return False
+    bedrooms = item.get("bedrooms")
+    if bedrooms is not None and actor_input.get("bedroomsMin") is not None:
+        if bedrooms < actor_input["bedroomsMin"]:
+            return False
+    wanted_type = (actor_input.get("propertyType") or "").strip().lower()
+    if wanted_type:
+        got_type = (item.get("propertyType") or "").strip().lower()
+        if got_type and got_type != wanted_type:
+            return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Search URL + location resolution
+# ---------------------------------------------------------------------------
+
+def is_location_identifier(value: str | None) -> bool:
+    """True when the value already is a Rightmove locationIdentifier
+    (``REGION^87490``, ``POSTCODE^1234567``, ...)."""
+    if not value:
+        return False
+    return bool(LOCATION_IDENTIFIER_RE.match(value.strip()))
+
+
+def build_search_url(location_identifier: str, actor_input: dict, index: int = 0) -> str:
+    """Search-page URL for one page of results.
+
+    ``index`` is the zero-based offset in listings (0, 24, 48, ...);
+    Rightmove pages carry 24 listings. ``propertyTypes``,
+    ``minBedrooms``, ``minPrice`` / ``maxPrice`` and ``sortType``
+    parameter names are plausible from Rightmove's public search URLs
+    but UNVERIFIED — the trial must check the URL the site emits.
+    Client-side filtering (``passes_filters``) is authoritative, so a
+    wrong server parameter cannot corrupt the output.
+    """
+    params: dict = {
+        "locationIdentifier": location_identifier,
+        "propertyTypes": PROPERTY_TYPES.get(
+            (actor_input.get("propertyType") or "").strip().lower(), ""
+        ),
+        "includeSSTC": "false",
+    }
+    if actor_input.get("bedroomsMin") is not None:
+        params["minBedrooms"] = str(actor_input["bedroomsMin"])
+    if actor_input.get("priceMin") is not None:
+        params["minPrice"] = str(actor_input["priceMin"])
+    if actor_input.get("priceMax") is not None:
+        params["maxPrice"] = str(actor_input["priceMax"])
+    sort_by = str(actor_input.get("sortBy") or "")
+    if sort_by in SORT_TYPES and SORT_TYPES[sort_by]:
+        params["sortType"] = SORT_TYPES[sort_by]
+    params["index"] = str(index)
+    return BASE + SEARCH_PATH + "?" + urlencode(params)
+
+
+def parse_typeahead_payload(data) -> list[dict]:
+    """Typeahead JSON -> [{"locationIdentifier", "displayName"}].
+
+    The endpoint returns a bare list of suggestions; a dict wrapping
+    the list under ``suggestions`` / ``results`` / ``data`` is also
+    accepted. Entries without a locationIdentifier are dropped.
+    """
+    items: list = []
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        for key in ("suggestions", "results", "data"):
+            if isinstance(data.get(key), list):
+                items = data[key]
+                break
+    out: list[dict] = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        identifier = entry.get("locationIdentifier")
+        if not identifier:
+            continue
+        out.append({
+            "locationIdentifier": str(identifier),
+            "displayName": _first_str(
+                entry.get("displayName"), entry.get("name"),
+                entry.get("text"),
+            ),
+        })
+    return out
+
+
+def pick_typeahead_suggestion(suggestions: list[dict], query: str) -> dict | None:
+    """Best suggestion for a typed area name, or None.
+
+    1. exact displayName match (case-insensitive);
+    2. displayName that starts with the query (e.g. "London" ->
+       "London, Greater London");
+    3. first suggestion whose displayName contains the query;
+    4. first suggestion at all (the endpoint already ranks by
+       relevance — a wrong first hit is still better than failing,
+       and the caller logs the displayName it picked).
+    """
+    if not suggestions:
+        return None
+    q = (query or "").strip().lower()
+    for sug in suggestions:
+        if (sug.get("displayName") or "").strip().lower() == q:
+            return sug
+    for sug in suggestions:
+        if (sug.get("displayName") or "").strip().lower().startswith(q):
+            return sug
+    for sug in suggestions:
+        if q and q in (sug.get("displayName") or "").lower():
+            return sug
+    return suggestions[0]
+
+
+async def resolve_location_identifier(page, location: str, location_identifier: str | None) -> str:
+    """Area name -> Rightmove locationIdentifier.
+
+    ``locationIdentifier`` input wins when given (the escape hatch
+    when typeahead fails). A ``location`` that already looks like an
+    identifier (``REGION^87490``) is used as-is. Otherwise the
+    Rightmove typeahead endpoint is fetched from inside the browser
+    (same origin, through the run's proxy) and the best suggestion is
+    picked. Raises ValueError with a usable hint when nothing
+    resolves — the run must fail loudly here, not silently search the
+    wrong area.
+    """
+    if location_identifier and location_identifier.strip():
+        return location_identifier.strip()
+    location = (location or "").strip()
+    if not location:
+        raise ValueError(
+            "Give location (area name, e.g. 'London') or locationIdentifier "
+            "(e.g. 'REGION^87490')."
+        )
+    if is_location_identifier(location):
+        return location
+    url = TYPEAHEAD_URL.format(query=quote(location))
+    try:
+        payload = await page.evaluate(
+            """async (url) => {
+                const r = await fetch(url, {headers: {'Accept': 'application/json'}});
+                return await r.text();
+            }""",
+            url,
+        )
+        suggestions = parse_typeahead_payload(json.loads(payload))
+    except Exception as exc:  # noqa: BLE001 - typeahead is best-effort
+        raise ValueError(
+            f"Could not resolve area '{location}' via Rightmove typeahead "
+            f"({type(exc).__name__}: {exc}). Pass locationIdentifier "
+            "directly instead, e.g. 'REGION^87490' for London "
+            "(find it in a Rightmove search URL in your browser)."
+        ) from exc
+    picked = pick_typeahead_suggestion(suggestions, location)
+    if picked is None:
+        raise ValueError(
+            f"Rightmove typeahead returned no area matching '{location}'. "
+            "Pass locationIdentifier directly instead, e.g. 'REGION^87490'."
+        )
+    Actor.log.info(
+        "Area '%s' resolved to %s (%s)",
+        location, picked["locationIdentifier"], picked.get("displayName"),
+    )
+    return picked["locationIdentifier"]
+
+
+# ---------------------------------------------------------------------------
+# Detail page (price history / description / tenure / sold price)
+# ---------------------------------------------------------------------------
+
+def parse_detail_next_data(data) -> dict:
+    """Detail-page fields from parsed __NEXT_DATA__, best-effort.
+
+    The detail-page JSON shape is UNVERIFIED (no real detail page has
+    ever been fetched). Every field tries several candidate paths;
+    anything absent comes back empty/None — never a crash, never a
+    guessed value. Keys tried, in order:
+
+    * description: propertyData.description / .text.description /
+      pageProps.description / .summary
+    * priceHistory: propertyData.priceHistory / .priceChanges /
+      .history (normalised by ``normalize_price_history``)
+    * soldPrice: propertyData.soldPrice(.amount) / .soldPrices[0]
+    * tenure: propertyData.tenure(.tenureType) / .tenureType
+    * sizeSqft: propertyData.size / .floorArea (see ``_size_sqft``)
+    """
+    out = {
+        "description": None,
+        "priceHistory": [],
+        "soldPrice": None,
+        "tenure": None,
+        "sizeSqft": None,
+    }
+    if not isinstance(data, dict):
+        return out
+    page_props = data.get("props", {}).get("pageProps", {}) if isinstance(data.get("props"), dict) else {}
+    candidates: list[dict] = []
+    for node in (page_props.get("propertyData"), page_props):
+        if isinstance(node, dict):
+            candidates.append(node)
+    # Some detail pages nest under pageProps.property / .data.
+    for key in ("property", "data"):
+        node = page_props.get(key)
+        if isinstance(node, dict):
+            candidates.append(node)
+
+    def first(*getters):
+        for get in getters:
+            try:
+                value = get()
+            except Exception:  # noqa: BLE001 - candidate path tolerance
+                continue
+            if value is not None:
+                return value
+        return None
+
+    for node in candidates:
+        if out["description"] is None:
+            out["description"] = _first_str(
+                node.get("description"),
+                _nested_get(node, "text", "description"),
+                node.get("summary"),
+            )
+        if not out["priceHistory"]:
+            out["priceHistory"] = normalize_price_history(
+                node.get("priceHistory") or node.get("priceChanges")
+                or node.get("history") or []
+            )
+        if out["soldPrice"] is None:
+            sold = node.get("soldPrice")
+            if isinstance(sold, dict):
+                out["soldPrice"] = parse_gbp_amount(
+                    sold.get("amount") or sold.get("price")
+                )
+            elif sold is not None:
+                out["soldPrice"] = parse_gbp_amount(sold)
+            if out["soldPrice"] is None and isinstance(node.get("soldPrices"), list):
+                first_sold = node["soldPrices"][0] if node["soldPrices"] else None
+                if isinstance(first_sold, dict):
+                    out["soldPrice"] = parse_gbp_amount(
+                        first_sold.get("amount") or first_sold.get("price")
+                    )
+        if out["tenure"] is None:
+            out["tenure"] = _first_str(
+                node.get("tenure") if isinstance(node.get("tenure"), str) else None,
+                _nested_get(node, "tenure", "tenureType"),
+                node.get("tenureType"),
+            )
+        if out["sizeSqft"] is None:
+            out["sizeSqft"] = _size_sqft(node)
+    return out
+
+
+def parse_detail_html(html_text: str) -> dict:
+    """Detail-page fields from raw HTML (empty result when the tag
+    is missing or does not parse)."""
+    data = _extract_next_data(html_text)
+    if data is None:
+        return {
+            "description": None, "priceHistory": [], "soldPrice": None,
+            "tenure": None, "sizeSqft": None,
+        }
+    return parse_detail_next_data(data)
+
+
+def enrich_from_detail(item: dict, detail: dict) -> dict:
+    """Merge detail-page fields into a listing record (in place).
+
+    Detail values fill only what the list payload left empty — never
+    overwrite list data with a differently formatted value — except
+    ``priceHistory`` / ``originalPrice`` / ``soldPrice``, which only
+    the detail page can provide. ``description`` from the detail page
+    replaces a list-level summary (the detail text is the full one).
+    """
+    if detail.get("description"):
+        item["description"] = detail["description"]
+    if detail.get("priceHistory"):
+        item["priceHistory"] = detail["priceHistory"]
+        original = original_price_from_history(
+            detail["priceHistory"], item.get("price")
+        )
+        if original is not None:
+            item["originalPrice"] = original
+    if detail.get("soldPrice") is not None and item.get("soldPrice") is None:
+        item["soldPrice"] = detail["soldPrice"]
+    if detail.get("tenure") and not item.get("tenure"):
+        item["tenure"] = detail["tenure"]
+    if detail.get("sizeSqft") is not None and not item.get("sizeSqft"):
+        item["sizeSqft"] = detail["sizeSqft"]
+    return item
+
+
+# ---------------------------------------------------------------------------
+# Incremental state (onlyNew) — DBA pattern, id -> last price
+# ---------------------------------------------------------------------------
+
+def compute_new_or_changed(items: list[dict], seen_prices: dict) -> tuple[list[dict], dict]:
+    """Split collected items into the alert set.
+
+    Returns (new_or_changed, changes) where ``changes`` maps id ->
+    ("new", None) or ("price_changed", old_price). Price-unchanged
+    listings are NOT in the alert set. ``seen_prices`` is updated in
+    place for every item (so the next run remembers this run's
+    prices even for unchanged listings).
+    """
+    new_or_changed: list[dict] = []
+    changes: dict = {}
+    for item in items:
+        item_id = item.get("id")
+        old = seen_prices.get(item_id)
+        if old is None:
+            new_or_changed.append(item)
+            changes[item_id] = ("new", None)
+        elif old != item.get("price"):
+            new_or_changed.append(item)
+            changes[item_id] = ("price_changed", old)
+        seen_prices[item_id] = item.get("price")
+    return new_or_changed, changes
+
+
+# ---------------------------------------------------------------------------
+# Notifications: webhook / Slack / Telegram (DBA pattern)
+# ---------------------------------------------------------------------------
+# One message per channel per run — or several, when a platform's
+# message limit forces a split (Slack 40,000 chars, Telegram 4,096).
+# Slack/Telegram push only four fields per listing: id, title (as the
+# link), listingUrl, status ("NEW" / "Price changed"). No prices in
+# chat messages. The webhook payload is JSON {"source",
+# "newOrChanged", "total", "items": [...]} with the FULL new/changed
+# list (no item cap — it is machine-read). Channels are independent:
+# one failing never blocks the others or the run. Notifications only
+# run when onlyNew found new/price-changed listings.
+
+def build_run_url() -> str | None:
+    """Link to this run in the Apify Console; None on a local run."""
+    actor_id = os.environ.get("APIFY_ACTOR_ID")
+    run_id = os.environ.get("APIFY_RUN_ID")
+    if not actor_id or not run_id:
+        return None
+    return f"https://console.apify.com/actors/{actor_id}/runs/{run_id}"
+
+
+def _summary_line(total: int, location: str) -> str:
+    """'Rightmove Property Monitor: 6 new or price-changed listings for "London" '."""
+    noun = "listing" if total == 1 else "listings"
+    line = f"Rightmove Property Monitor: {total} new or price-changed {noun}"
+    if location:
+        line += f' for "{location}"'
+    return line
+
+
+def _item_suffix(item: dict, changes: dict) -> str:
+    """' — NEW' / ' — Price changed' / ''."""
+    change = changes.get(item.get("id"))
+    if not change:
+        return ""
+    kind, _old_price = change
+    if kind == "new":
+        return " — NEW"
+    if kind == "price_changed":
+        return " — Price changed"
+    return ""
+
+
+def _item_line(item: dict, changes: dict, telegram: bool) -> str:
+    """One listing as four fields: id, title (linked to its URL), status."""
+    title = item.get("title") or "Untitled listing"
+    url = item.get("listingUrl") or ""
+    listing_id = item.get("id")
+    id_prefix = f"{listing_id} — " if listing_id not in (None, "") else ""
+    if telegram:
+        title = html.escape(title)
+        url = html.escape(url, quote=True)
+        id_prefix = html.escape(id_prefix)
+        return f"• {id_prefix}<a href=\"{url}\">{title}</a>{_item_suffix(item, changes)}"
+    return f"• {id_prefix}<{url}|{title}>{_item_suffix(item, changes)}"
+
+
+def _chunk_message(
+    item_lines: list[str], max_chars: int, header: str, footer: str
+) -> list[str]:
+    """Split item lines into messages of at most max_chars, each
+    starting with the header and ending with the footer. Nothing is
+    dropped: a run that does not fit in one message is split into
+    several. A single line longer than the limit is truncated (with
+    "…") so it can still be sent."""
+    chunks: list[str] = []
+    current: list[str] = []
+    base_len = len(header) + 1 + len(footer)
+    current_len = base_len
+    for line in item_lines:
+        if len(header) + 1 + len(line) + 1 + len(footer) > max_chars:
+            keep = max_chars - len(header) - len(footer) - 3
+            line = line[: max(keep, 0)] + "…"
+        if current and current_len + 1 + len(line) > max_chars:
+            chunks.append("\n".join([header, *current, footer]))
+            current = []
+            current_len = base_len
+        current.append(line)
+        current_len += 1 + len(line)
+    chunks.append("\n".join([header, *current, footer]))
+    return chunks
+
+
+def build_slack_messages(
+    items: list[dict],
+    total: int,
+    run_url: str | None,
+    location: str,
+    changes: dict,
+) -> list[str]:
+    """Slack messages: summary + one 4-field line per new/changed listing."""
+    header = _summary_line(total, location)
+    footer = f"<{run_url}|View run>" if run_url else "Full results are in the run's dataset."
+    lines = [_item_line(item, changes, telegram=False) for item in items]
+    return _chunk_message(lines, SLACK_MAX_CHARS, header, footer)
+
+
+def build_telegram_messages(
+    items: list[dict],
+    total: int,
+    run_url: str | None,
+    location: str,
+    changes: dict,
+) -> list[str]:
+    """Same content as the Slack messages, as Telegram HTML."""
+    header = f"<b>{html.escape(_summary_line(total, location))}</b>"
+    if run_url:
+        footer = f"<a href=\"{html.escape(run_url, quote=True)}\">View run</a>"
+    else:
+        footer = "Full results are in the run's dataset."
+    lines = [_item_line(item, changes, telegram=True) for item in items]
+    return _chunk_message(lines, TELEGRAM_MAX_CHARS, header, footer)
+
+
+def _post_chunks(post_one, chunks: list[str], delay_s: float = NOTIFICATION_CHUNK_DELAY_S) -> bool:
+    """Post each chunk with a pause between them. True only when every
+    chunk posted; never raises, so a failed notification can never
+    fail the run."""
+    ok = True
+    for i, text in enumerate(chunks):
+        if i:
+            time.sleep(delay_s)
+        if not post_one(text):
+            ok = False
+    return ok
+
+
+def _post_json(
+    url: str, payload: dict, extra_headers: dict | None = None
+) -> bool:
+    """POST a JSON body to an http(s) URL. True on a 2xx response,
+    False otherwise — never raises. The URL itself is never logged
+    (it may carry a secret token)."""
+    if not url or not str(url).startswith(("http://", "https://")):
+        return False
+    headers = {"Content-Type": "application/json"}
+    if extra_headers:
+        headers.update({str(k): str(v) for k, v in extra_headers.items()})
+    try:
+        resp = requests.post(
+            str(url), json=payload, headers=headers, timeout=NOTIFICATION_TIMEOUT_S
+        )
+    except requests.RequestException as exc:
+        LOGGER.warning(
+            "Notification POST to %s failed: %s",
+            urlparse(str(url)).netloc or "notification endpoint",
+            exc,
+        )
+        return False
+    if 200 <= resp.status_code < 300:
+        return True
+    LOGGER.warning(
+        "Notification POST to %s returned HTTP %s.",
+        urlparse(str(url)).netloc or "notification endpoint",
+        resp.status_code,
+    )
+    return False
+
+
+def post_webhook(
+    webhook_url: str | None, payload: dict, headers: dict | None = None
+) -> bool:
+    """POST the payload to the generic webhook URL."""
+    if not webhook_url or not str(webhook_url).startswith(("http://", "https://")):
+        LOGGER.warning("webhookUrl is not an http(s) URL, skipping webhook.")
+        return False
+    return _post_json(webhook_url, payload, headers)
+
+
+def post_slack(slack_webhook_url: str | None, text: str) -> bool:
+    """POST {"text": ...} to a Slack Incoming Webhook URL."""
+    if not slack_webhook_url or not str(slack_webhook_url).startswith(
+        ("http://", "https://")
+    ):
+        LOGGER.warning("slackWebhookUrl is not an http(s) URL, skipping Slack.")
+        return False
+    return _post_json(slack_webhook_url, {"text": text})
+
+
+def post_telegram(
+    bot_token: str | None,
+    chat_id: str | None,
+    text: str,
+    api_base: str = "https://api.telegram.org",
+) -> bool:
+    """Send a Telegram Bot API sendMessage. The token is part of the
+    URL, so it is never logged. ``api_base`` exists only so tests can
+    point the call at a local server; production always uses
+    api.telegram.org."""
+    if not bot_token or not chat_id:
+        return False
+    url = f"{api_base}/bot{bot_token}/sendMessage"
+    return _post_json(
+        url,
+        {
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Browser run
+# ---------------------------------------------------------------------------
+
+async def _load_real_page(page, url: str, poll_seconds: int) -> tuple[str, str | None, int | None, bool]:
+    """Load a URL and poll until it is a real page (or the poll runs
+    out). Returns (html, title, http_status, saw_challenge). Never
+    raises for a bad page — the caller judges the result."""
+    resp = await page.goto(url, wait_until="domcontentloaded", timeout=90000)
+    http_status = resp.status if resp else None
+    saw_challenge = False
+    html_text, title = "", None
+    for _ in range(max(1, poll_seconds // 5)):
+        html_text = await page.content()
+        title = await page.title()
+        if _is_real_page(html_text, title):
+            break
+        if _challenge_present(html_text, title):
+            saw_challenge = True
+        await page.wait_for_timeout(5000)
+    html_text = await page.content()
+    title = await page.title()
+    return html_text, title, http_status, saw_challenge
+
+
+async def run_browser(actor_input: dict, push, log) -> dict:
+    """Camoufox run: resolve area -> page through search results ->
+    optional detail enrichment -> push. ``push`` is an async callable
+    taking one output record. Returns a summary dict."""
+    location = (actor_input.get("location") or "").strip()
+    location_identifier_in = actor_input.get("locationIdentifier") or None
+    max_items = int(actor_input.get("maxItems") or 50)
+    max_pages = int(actor_input.get("maxPagesPerSearch") or 0)
+    fetch_details = bool(actor_input.get("fetchDetails"))
+    poll_seconds = int(actor_input.get("pollSeconds") or POLL_SECONDS_DEFAULT)
+    delay_s = (int(actor_input.get("requestDelayMs") or 300)) / 1000.0
+
+    proxy_cfg = apply_proxy_defaults(dict(actor_input.get("proxyConfiguration") or {}))
+    proxy_configuration = await resolve_proxy_configuration(proxy_cfg)
+    session_id = "rightmove_" + uuid.uuid4().hex[:12]
+    proxy_url = None
+    if proxy_configuration is not None:
+        proxy_url = await resolve_attempt_proxy_url(proxy_configuration, session_id=session_id)
+    elif proxy_cfg.get("proxyUrls"):
+        proxy_url = proxy_cfg["proxyUrls"][0]
+    if not proxy_url:
+        raise RuntimeError(
+            "No Apify Proxy configuration — check the run's proxy settings."
+        )
+
+    from camoufox.async_api import AsyncCamoufox
+
+    collected: list[dict] = []
+    result_count: int | None = None
+    pages_loaded = 0
+    async with AsyncCamoufox(**_camoufox_launch_kwargs(proxy_url)) as browser:
+        page, context = await _open_page(browser, proxy_url)
+        try:
+            location_id = await resolve_location_identifier(
+                page, location, location_identifier_in
+            )
+            log(f"Location resolved: {location_id}")
+            page_index = 0
+            while True:
+                if max_items and len(collected) >= max_items:
+                    break
+                if max_pages and page_index >= max_pages:
+                    break
+                url = build_search_url(location_id, actor_input, index=page_index * PAGE_SIZE)
+                html_text, title, http_status, saw_challenge = await _load_real_page(
+                    page, url, poll_seconds
+                )
+                pages_loaded += 1
+                if _challenge_present(html_text, title):
+                    raise RuntimeError(
+                        f"Rightmove challenge/block page on {url} "
+                        f"(HTTP {http_status}, title {title!r}). "
+                        "Try re-running with apifyProxyGroups UNBLOCKER."
+                    )
+                if not _is_real_page(html_text, title):
+                    raise RuntimeError(
+                        f"Search page did not load as a real listing page: {url} "
+                        f"(HTTP {http_status}, title {title!r}, "
+                        f"saw_challenge={saw_challenge})."
+                    )
+                raw_listings, page_result_count, parse_ok = extract_search_listings(html_text)
+                if not parse_ok:
+                    raise RuntimeError(
+                        f"__NEXT_DATA__ missing or unparsable on {url} "
+                        "(site may have changed shape)."
+                    )
+                if page_result_count is not None:
+                    result_count = page_result_count
+                log(
+                    f"Page {page_index + 1}: {len(raw_listings)} listings "
+                    f"(resultCount={page_result_count})"
+                )
+                if not raw_listings:
+                    break
+                for raw in raw_listings:
+                    item = normalize_property(raw, url)
+                    if not item.get("id"):
+                        continue
+                    if passes_filters(item, actor_input):
+                        collected.append(item)
+                collected = dedupe_items(collected)
+                if len(raw_listings) < PAGE_SIZE:
+                    break  # last page
+                if result_count is not None and len(collected) >= result_count:
+                    break
+                page_index += 1
+                if delay_s:
+                    await asyncio.sleep(delay_s)
+
+            collected = collected[:max_items] if max_items else collected
+
+            if fetch_details:
+                for item in collected:
+                    if not item.get("listingUrl"):
+                        continue
+                    try:
+                        html_text, title, _status, _saw = await _load_real_page(
+                            page, item["listingUrl"], poll_seconds
+                        )
+                        if _is_real_page(html_text, title) and not _challenge_present(html_text, title):
+                            enrich_from_detail(item, parse_detail_html(html_text))
+                        else:
+                            log(f"detail page not real for {item['id']}, keeping list data")
+                    except Exception as exc:  # noqa: BLE001 - one bad detail must not kill the run
+                        log(f"detail failed {item['listingUrl']}: {exc}")
+                    if delay_s:
+                        await asyncio.sleep(delay_s)
+        finally:
+            await page.close()
+            if context is not None:
+                await context.close()
+
+    for item in collected:
+        await push(item)
+    return {
+        "items": len(collected),
+        "pagesLoaded": pages_loaded,
+        "resultCount": result_count,
+        "locationIdentifier": location_id,
+    }
+
+
+async def send_notifications(actor_input: dict, pushed: list[dict], changes: dict, new_or_changed: list[dict]) -> None:
+    """Post the alert set to webhook / Slack / Telegram (independent
+    channels; a failure in one never blocks the others or the run)."""
+    if not new_or_changed:
+        return
+    location = (actor_input.get("location") or "").strip()
+    run_url = build_run_url()
+    webhook_url = actor_input.get("webhookUrl")
+    if webhook_url:
+        headers = {"Content-Type": "application/json"}
+        headers.update(actor_input.get("webhookHeaders") or {})
+        if post_webhook(
+            webhook_url,
+            {
+                "source": "rightmove-property-monitor",
+                "newOrChanged": len(new_or_changed),
+                "total": len(pushed),
+                "items": new_or_changed,
+            },
+            headers,
+        ):
+            Actor.log.info("Webhook notification sent.")
+        else:
+            Actor.log.warning("webhook failed (ignored)")
+    slack_url = actor_input.get("slackWebhookUrl")
+    if slack_url:
+        chunks = build_slack_messages(
+            new_or_changed, len(new_or_changed), run_url, location, changes
+        )
+        if _post_chunks(lambda t: post_slack(slack_url, t), chunks):
+            msg = "Slack notification sent"
+            if len(chunks) > 1:
+                msg += f" ({len(chunks)} messages)"
+            Actor.log.info(msg + ".")
+        else:
+            Actor.log.warning("Slack notification failed (ignored)")
+    telegram_token = actor_input.get("telegramBotToken")
+    telegram_chat_id = actor_input.get("telegramChatId")
+    if telegram_token or telegram_chat_id:
+        if not (telegram_token and telegram_chat_id):
+            Actor.log.warning(
+                "Telegram needs both telegramBotToken and telegramChatId; "
+                "only one is set, skipping Telegram."
+            )
+        else:
+            chunks = build_telegram_messages(
+                new_or_changed, len(new_or_changed), run_url, location, changes
+            )
+            if _post_chunks(
+                lambda t: post_telegram(telegram_token, telegram_chat_id, t),
+                chunks,
+            ):
+                msg = "Telegram notification sent"
+                if len(chunks) > 1:
+                    msg += f" ({len(chunks)} messages)"
+                Actor.log.info(msg + ".")
+            else:
+                Actor.log.warning("Telegram notification failed (ignored)")
+
+
+async def main() -> None:
+    async with Actor:
+        actor_input = await Actor.get_input() or {}
+        # No setdefault() on actor_input fields, and no "default" on any
+        # array field in input_schema.json: a schema "default" on an
+        # array makes the platform rewrite a pasted empty array, and a
+        # code setdefault would silently change an API/timer caller's
+        # input. (Same lesson as the US registry Actor, 2026-11-28.)
+        # The only setdefault() calls in this file are inside
+        # apply_proxy_defaults(), which fills the *proxy sub-object*
+        # at runtime from the verified probe — the platform never
+        # rewrites those.
+
+        pushed: list[dict] = []
+
+        async def push(item: dict) -> None:
+            pushed.append(item)
+            await Actor.push_data(item)
+
+        # Incremental state: named KV store, id -> last price.
+        only_new = bool(actor_input.get("onlyNew"))
+        reset_state = bool(actor_input.get("resetState"))
+        store = None
+        seen_prices: dict = {}
+        if only_new:
+            store = await Actor.open_key_value_store(name=STATE_STORE_NAME)
+            if reset_state:
+                await store.set_value("seen-prices", {})
+            else:
+                seen_prices = await store.get_value("seen-prices") or {}
+
+        result = await run_browser(
+            actor_input, push, lambda msg: Actor.log.info(msg)
+        )
+
+        if only_new and store is not None:
+            new_or_changed, changes = compute_new_or_changed(pushed, seen_prices)
+            await store.set_value("seen-prices", seen_prices)
+            Actor.log.info(
+                f"onlyNew: {len(new_or_changed)} new/changed of {len(pushed)} total"
+            )
+            await send_notifications(actor_input, pushed, changes, new_or_changed)
+
+        Actor.log.info(
+            f"Done: {result['items']} listings pushed "
+            f"({result['pagesLoaded']} pages, resultCount={result['resultCount']})."
+        )
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

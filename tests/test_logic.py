@@ -1,0 +1,638 @@
+"""Unit tests for the Rightmove Property Monitor Actor (pure functions
+only — the live browser path can only run on the Apify platform).
+
+Run: python -m unittest discover -s tests -v
+"""
+import json
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from src.main import (  # noqa: E402
+    _camoufox_launch_kwargs,
+    _challenge_present,
+    _is_real_page,
+    _is_unblocker_proxy,
+    apply_proxy_defaults,
+    build_search_url,
+    build_slack_messages,
+    build_telegram_messages,
+    compute_new_or_changed,
+    dedupe_items,
+    enrich_from_detail,
+    extract_search_listings,
+    find_result_count,
+    is_location_identifier,
+    normalize_price_history,
+    normalize_property,
+    original_price_from_history,
+    parse_detail_html,
+    parse_detail_next_data,
+    parse_gbp_amount,
+    parse_typeahead_payload,
+    passes_filters,
+    pick_typeahead_suggestion,
+    price_of_listing,
+)
+
+RM_BLOCKED = (
+    "<html><head><title>403 Forbidden</title></head><body>"
+    "<h1>Error 54113</h1><p>Varnish cache server</p>"
+    "</body></html>"
+)
+
+
+def _next_data_html(payload):
+    blob = json.dumps(payload)
+    return (
+        "<html><head><title>Properties For Sale in London | Rightmove</title>"
+        '<script id="__NEXT_DATA__" type="application/json">'
+        + blob
+        + "</script></head><body></body></html>"
+    )
+
+
+def _search_html(properties, **extra):
+    search_results = {"properties": properties}
+    search_results.update(extra)
+    return _next_data_html(
+        {"props": {"pageProps": {"searchResults": search_results}}}
+    )
+
+
+RM_PROP_A = {
+    "id": 12345678,
+    "price": {"amount": 550000,
+              "displayPrices": [{"displayPrice": "£550,000"}]},
+    "bedrooms": 2,
+    "bathrooms": 1,
+    "propertyType": "Flat",
+    "displayAddress": "Camden High Street, London NW1",
+    "propertyUrl": "/properties/12345678",
+    "images": [{"srcUrl": "https://media.rightmove.co.uk/a.jpg"},
+               {"srcUrl": "https://media.rightmove.co.uk/b.jpg"}],
+    "latitude": 51.5416,
+    "longitude": -0.1441,
+}
+RM_PROP_B = {
+    "id": 87654321,
+    "price": {"amount": 725000},
+    "bedrooms": 3,
+    "bathrooms": 2,
+    "propertyType": "Terraced",
+    "displayAddress": "Regent's Park Road, London NW1",
+    "propertyUrl": "/properties/87654321",
+    "latitude": 51.5390,
+    "longitude": -0.1465,
+}
+# A promoted/featured repeat of A (same id, as the 25th item on a
+# 24-per-page search page would be).
+RM_PROP_A_PROMOTED = dict(RM_PROP_A, propertyUrl="/properties/12345678")
+
+
+def _page_of(n, start_id=10000000):
+    """n realistic listings with distinct ids."""
+    out = []
+    for i in range(n):
+        prop = dict(RM_PROP_A)
+        prop = {**prop, "id": start_id + i,
+                "propertyUrl": f"/properties/{start_id + i}",
+                "price": {"amount": 500000 + i * 1000}}
+        out.append(prop)
+    return out
+
+
+class TestProxyDefaults(unittest.TestCase):
+    def test_default_is_residential_gb(self):
+        cfg = apply_proxy_defaults({})
+        self.assertTrue(cfg["useApifyProxy"])
+        self.assertEqual(cfg["apifyProxyGroups"], ["RESIDENTIAL"])
+        self.assertEqual(cfg["apifyProxyCountry"], "GB")
+
+    def test_unblocker_gets_no_country(self):
+        cfg = apply_proxy_defaults({"apifyProxyGroups": ["UNBLOCKER"]})
+        self.assertNotIn("apifyProxyCountry", cfg)
+
+    def test_caller_value_never_replaced(self):
+        cfg = apply_proxy_defaults({
+            "apifyProxyGroups": ["RESIDENTIAL"],
+            "apifyProxyCountry": "DE",
+        })
+        self.assertEqual(cfg["apifyProxyCountry"], "DE")
+
+    def test_proxy_urls_bypass_defaults(self):
+        cfg = apply_proxy_defaults({"proxyUrls": ["http://u:p@h:1"]})
+        self.assertNotIn("apifyProxyGroups", cfg)
+
+
+class TestUnblockerDetection(unittest.TestCase):
+    def test_unblocker_true(self):
+        self.assertTrue(_is_unblocker_proxy(
+            "http://groups-UNBLOCKER:pass@proxy.apify.com:8000"))
+        self.assertTrue(_is_unblocker_proxy(
+            "http://groups-unblocker:pass@proxy.apify.com:8000"))
+
+    def test_others_false(self):
+        self.assertFalse(_is_unblocker_proxy(
+            "http://groups-RESIDENTIAL:pass@proxy.apify.com:8000"))
+        self.assertFalse(_is_unblocker_proxy(None))
+        self.assertFalse(_is_unblocker_proxy(""))
+
+
+class TestLaunchKwargs(unittest.TestCase):
+    def test_residential_geoip_on(self):
+        kw = _camoufox_launch_kwargs(
+            "http://groups-RESIDENTIAL:pass@proxy.apify.com:8000")
+        self.assertTrue(kw["geoip"])
+        self.assertEqual(kw["headless"], "virtual")
+        self.assertTrue(kw["humanize"])
+        self.assertFalse(kw["canvas_noise"])
+        self.assertEqual(kw["proxy"]["server"], "http://proxy.apify.com:8000")
+        self.assertEqual(kw["proxy"]["username"], "groups-RESIDENTIAL")
+        self.assertEqual(kw["proxy"]["password"], "pass")
+
+    def test_unblocker_geoip_off(self):
+        kw = _camoufox_launch_kwargs(
+            "http://groups-UNBLOCKER:pass@proxy.apify.com:8000")
+        self.assertFalse(kw["geoip"])
+
+    def test_no_proxy_no_proxy_key(self):
+        kw = _camoufox_launch_kwargs(None)
+        self.assertNotIn("proxy", kw)
+        self.assertTrue(kw["geoip"])
+
+
+class TestChallengeDetection(unittest.TestCase):
+    def test_varnish_error_54113(self):
+        self.assertTrue(_challenge_present(RM_BLOCKED, "403 Forbidden"))
+
+    def test_generic_challenge_title(self):
+        self.assertTrue(_challenge_present(
+            "<html><body>Please verify you are a human</body></html>",
+            "Just a moment..."))
+
+    def test_real_page_clean(self):
+        self.assertFalse(_challenge_present(
+            _search_html([RM_PROP_A]),
+            "Properties For Sale in London | Rightmove"))
+
+
+class TestGbpParsing(unittest.TestCase):
+    def test_pounds_with_comma_separator(self):
+        self.assertEqual(parse_gbp_amount("£550,000"), 550000)
+        self.assertEqual(parse_gbp_amount("£1,250,000"), 1250000)
+
+    def test_bare_number_and_int(self):
+        self.assertEqual(parse_gbp_amount("550000"), 550000)
+        self.assertEqual(parse_gbp_amount(550000), 550000)
+
+    def test_poa_is_none(self):
+        self.assertIsNone(parse_gbp_amount("POA"))
+        self.assertIsNone(parse_gbp_amount("Price on application"))
+        self.assertIsNone(parse_gbp_amount(None))
+        self.assertIsNone(parse_gbp_amount(""))
+
+    def test_price_of_listing_nested(self):
+        amount, display = price_of_listing(RM_PROP_A)
+        self.assertEqual(amount, 550000)
+        self.assertEqual(display, "£550,000")
+
+    def test_price_of_listing_flat_string(self):
+        amount, display = price_of_listing({"price": "£725,000"})
+        self.assertEqual(amount, 725000)
+
+    def test_price_of_listing_missing(self):
+        amount, display = price_of_listing({"id": 1})
+        self.assertIsNone(amount)
+        self.assertIsNone(display)
+
+
+class TestNextDataExtraction(unittest.TestCase):
+    def test_counts_listings_from_next_data(self):
+        listings, count, ok = extract_search_listings(
+            _search_html([RM_PROP_A, RM_PROP_B], resultCount=1234))
+        self.assertTrue(ok)
+        self.assertEqual(len(listings), 2)
+        self.assertEqual(count, 1234)
+        self.assertEqual(listings[0]["id"], 12345678)
+
+    def test_empty_properties_is_zero_not_error(self):
+        listings, count, ok = extract_search_listings(
+            _search_html([], resultCount=0))
+        self.assertTrue(ok)
+        self.assertEqual(listings, [])
+        self.assertEqual(count, 0)
+
+    def test_no_next_data(self):
+        listings, count, ok = extract_search_listings(
+            "<html><head><title>x</title></head><body></body></html>")
+        self.assertFalse(ok)
+        self.assertEqual(listings, [])
+        self.assertIsNone(count)
+
+    def test_malformed_next_data(self):
+        html = (
+            "<html><head>"
+            '<script id="__NEXT_DATA__" type="application/json">{not json</script>'
+            "</head><body></body></html>"
+        )
+        listings, count, ok = extract_search_listings(html)
+        self.assertFalse(ok)
+        self.assertEqual(listings, [])
+
+    def test_nested_properties_fallback(self):
+        html = _next_data_html({"props": {"pageProps": {"other": {
+            "properties": [RM_PROP_A, RM_PROP_B]}}}})
+        listings, count, ok = extract_search_listings(html)
+        self.assertTrue(ok)
+        self.assertEqual(len(listings), 2)
+
+    def test_blocked_page_not_real(self):
+        self.assertFalse(_is_real_page(RM_BLOCKED, "403 Forbidden"))
+
+    def test_real_page_with_next_data(self):
+        self.assertTrue(_is_real_page(
+            _search_html([RM_PROP_A]),
+            "Properties For Sale in London | Rightmove"))
+
+
+class TestResultCount(unittest.TestCase):
+    def test_result_count_primary(self):
+        self.assertEqual(find_result_count({"resultCount": 1234}), 1234)
+
+    def test_result_count_sibling_keys(self):
+        # resultCount was NOT found on the probe trial page; every
+        # plausible sibling name must be tried.
+        for key in ("totalResults", "resultsCount", "count",
+                    "numberOfProperties", "totalCount"):
+            with self.subTest(key=key):
+                self.assertEqual(find_result_count({key: 77}), 77)
+
+    def test_result_count_prefers_first_candidate(self):
+        self.assertEqual(
+            find_result_count({"resultCount": 10, "totalResults": 20}), 10)
+
+    def test_result_count_none_when_absent(self):
+        self.assertIsNone(find_result_count({"properties": []}))
+        self.assertIsNone(find_result_count(None))
+        self.assertIsNone(find_result_count({}))
+
+    def test_result_count_bool_is_not_a_count(self):
+        self.assertIsNone(find_result_count({"resultCount": True}))
+
+
+class TestNormalizeProperty(unittest.TestCase):
+    def test_field_order_and_values(self):
+        item = normalize_property(RM_PROP_A)
+        self.assertEqual(list(item.keys()), [
+            "id", "title", "price", "currency", "originalPrice",
+            "propertyType", "bedrooms", "bathrooms", "sizeSqft",
+            "tenure", "location", "listingUrl", "imageUrl", "images",
+            "priceHistory", "soldPrice", "description", "scrapedAt",
+        ])
+        self.assertEqual(item["id"], "12345678")
+        self.assertEqual(item["title"], "Camden High Street, London NW1")
+        self.assertEqual(item["price"], 550000)
+        self.assertEqual(item["currency"], "GBP")
+        self.assertIsNone(item["originalPrice"])
+        self.assertEqual(item["propertyType"], "Flat")
+        self.assertEqual(item["bedrooms"], 2)
+        self.assertEqual(item["bathrooms"], 1)
+        self.assertEqual(item["location"], "Camden High Street, London NW1")
+        self.assertEqual(item["listingUrl"],
+                         "https://www.rightmove.co.uk/properties/12345678")
+        self.assertEqual(item["imageUrl"], "https://media.rightmove.co.uk/a.jpg")
+        self.assertEqual(len(item["images"]), 2)
+        self.assertEqual(item["priceHistory"], [])
+        self.assertIsNone(item["soldPrice"])
+        self.assertIsNotNone(item["scrapedAt"])
+
+    def test_missing_price_stays_none(self):
+        item = normalize_property({"id": 5, "displayAddress": "Somewhere"})
+        self.assertIsNone(item["price"])
+        self.assertIsNone(item["originalPrice"])
+        item_no_id = normalize_property({"displayAddress": "Somewhere"})
+        self.assertIsNone(item_no_id["listingUrl"])
+
+    def test_listing_url_built_from_id(self):
+        item = normalize_property({"id": 999, "displayAddress": "X"})
+        self.assertEqual(item["listingUrl"],
+                         "https://www.rightmove.co.uk/properties/999")
+
+
+class TestPriceHistory(unittest.TestCase):
+    def test_normalize_entries(self):
+        history = normalize_price_history([
+            {"date": "2026-10-01", "price": "£600,000"},
+            {"date": "2026-11-01", "price": 550000, "label": "Reduced"},
+        ])
+        self.assertEqual(history, [
+            {"date": "2026-10-01", "price": 600000, "label": None},
+            {"date": "2026-11-01", "price": 550000, "label": "Reduced"},
+        ])
+
+    def test_entries_without_price_dropped(self):
+        history = normalize_price_history([
+            {"date": "2026-10-01", "price": "POA"},
+            {"date": "2026-11-01", "price": 550000},
+        ])
+        self.assertEqual(len(history), 1)
+
+    def test_wrapped_dict(self):
+        history = normalize_price_history(
+            {"history": [{"date": "2026-01-01", "price": 700000}]})
+        self.assertEqual(len(history), 1)
+
+    def test_original_price_on_drop(self):
+        history = normalize_price_history([
+            {"date": "2026-10-01", "price": 600000},
+            {"date": "2026-11-01", "price": 550000},
+        ])
+        self.assertEqual(original_price_from_history(history, 550000), 600000)
+
+    def test_original_price_none_without_drop(self):
+        history = normalize_price_history([
+            {"date": "2026-10-01", "price": 550000},
+        ])
+        self.assertIsNone(original_price_from_history(history, 550000))
+        self.assertIsNone(original_price_from_history([], 550000))
+
+
+class TestDedupAndPaging(unittest.TestCase):
+    def test_25th_promoted_repeat_deduped(self):
+        # 24 real listings + the same id once more as a promoted slot.
+        page = _page_of(24) + [dict(_page_of(1)[0])]
+        items = [normalize_property(p) for p in page]
+        self.assertEqual(len(items), 25)
+        deduped = dedupe_items(items)
+        self.assertEqual(len(deduped), 24)
+        self.assertEqual(len({i["id"] for i in deduped}), 24)
+
+    def test_same_id_across_pages_deduped(self):
+        a = normalize_property(RM_PROP_A)
+        b = normalize_property(RM_PROP_B)
+        self.assertEqual(len(dedupe_items([a, b, a])), 2)
+
+    def test_id_less_records_kept(self):
+        a = normalize_property({"displayAddress": "No id here"})
+        self.assertEqual(len(dedupe_items([a, a])), 2)
+
+    def test_search_url_index_steps_by_24(self):
+        base = build_search_url("REGION^87490", {}, index=0)
+        self.assertIn("index=0", base)
+        self.assertIn("locationIdentifier=REGION%5E87490", base)
+        page2 = build_search_url("REGION^87490", {}, index=24)
+        self.assertIn("index=24", page2)
+        page3 = build_search_url("REGION^87490", {}, index=48)
+        self.assertIn("index=48", page3)
+
+    def test_search_url_carries_filters_and_sort(self):
+        url = build_search_url("REGION^87490", {
+            "propertyType": "flat", "bedroomsMin": 2,
+            "priceMin": 300000, "priceMax": 600000, "sortBy": "6",
+        }, index=0)
+        self.assertIn("propertyTypes=flat", url)
+        self.assertIn("minBedrooms=2", url)
+        self.assertIn("minPrice=300000", url)
+        self.assertIn("maxPrice=600000", url)
+        self.assertIn("sortType=6", url)
+
+    def test_search_url_no_sort_when_empty(self):
+        url = build_search_url("REGION^87490", {"sortBy": ""}, index=0)
+        self.assertNotIn("sortType", url)
+
+
+class TestFilters(unittest.TestCase):
+    def test_price_bounds(self):
+        item = normalize_property(RM_PROP_A)  # £550,000
+        self.assertTrue(passes_filters(item, {}))
+        self.assertFalse(passes_filters(item, {"priceMin": 600000}))
+        self.assertFalse(passes_filters(item, {"priceMax": 500000}))
+        self.assertTrue(passes_filters(
+            item, {"priceMin": 500000, "priceMax": 600000}))
+
+    def test_bedrooms_min(self):
+        item = normalize_property(RM_PROP_A)  # 2 beds
+        self.assertTrue(passes_filters(item, {"bedroomsMin": 2}))
+        self.assertFalse(passes_filters(item, {"bedroomsMin": 3}))
+
+    def test_property_type(self):
+        item = normalize_property(RM_PROP_A)  # Flat
+        self.assertTrue(passes_filters(item, {"propertyType": "flat"}))
+        self.assertFalse(passes_filters(item, {"propertyType": "detached"}))
+        # A listing with no type stated is kept (missing != mismatch).
+        no_type = normalize_property({"id": 1, "price": {"amount": 100}})
+        self.assertTrue(passes_filters(no_type, {"propertyType": "flat"}))
+
+    def test_missing_price_kept_under_price_bounds(self):
+        item = normalize_property({"id": 1, "displayAddress": "X"})
+        self.assertTrue(passes_filters(item, {"priceMin": 100000}))
+
+
+class TestLocationResolution(unittest.TestCase):
+    def test_identifier_passthrough(self):
+        self.assertTrue(is_location_identifier("REGION^87490"))
+        self.assertTrue(is_location_identifier("POSTCODE^1234567"))
+        self.assertFalse(is_location_identifier("London"))
+        self.assertFalse(is_location_identifier(""))
+        self.assertFalse(is_location_identifier(None))
+
+    def test_parse_typeahead_list(self):
+        data = [
+            {"locationIdentifier": "REGION^87490",
+             "displayName": "London, Greater London"},
+            {"locationIdentifier": "REGION^123",
+             "displayName": "London Bridge"},
+            {"displayName": "No id here"},
+        ]
+        parsed = parse_typeahead_payload(data)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]["locationIdentifier"], "REGION^87490")
+
+    def test_parse_typeahead_wrapped_dict(self):
+        parsed = parse_typeahead_payload({"suggestions": [
+            {"locationIdentifier": "REGION^87490", "displayName": "London"}]})
+        self.assertEqual(len(parsed), 1)
+
+    def test_pick_exact_match_first(self):
+        suggestions = [
+            {"locationIdentifier": "REGION^1", "displayName": "London Bridge"},
+            {"locationIdentifier": "REGION^87490", "displayName": "London"},
+        ]
+        picked = pick_typeahead_suggestion(suggestions, "London")
+        self.assertEqual(picked["locationIdentifier"], "REGION^87490")
+
+    def test_pick_prefix_then_contains_then_first(self):
+        suggestions = [
+            {"locationIdentifier": "REGION^1", "displayName": "Greater London"},
+            {"locationIdentifier": "REGION^2", "displayName": "London, UK"},
+        ]
+        picked = pick_typeahead_suggestion(suggestions, "London")
+        self.assertEqual(picked["locationIdentifier"], "REGION^2")
+        self.assertIsNone(pick_typeahead_suggestion([], "London"))
+
+
+class TestDetailParsing(unittest.TestCase):
+    def _detail_html(self, property_data):
+        return _next_data_html(
+            {"props": {"pageProps": {"propertyData": property_data}}})
+
+    def test_price_history_and_tenure_from_detail(self):
+        detail = parse_detail_html(self._detail_html({
+            "description": "Spacious flat near the station.",
+            "priceHistory": [
+                {"date": "2026-09-01", "price": 600000},
+                {"date": "2026-11-01", "price": 550000},
+            ],
+            "tenure": {"tenureType": "Leasehold"},
+            "size": {"maximumSize": 850, "minimumSize": 820},
+        }))
+        self.assertEqual(detail["description"], "Spacious flat near the station.")
+        self.assertEqual(len(detail["priceHistory"]), 2)
+        self.assertEqual(detail["tenure"], "Leasehold")
+        self.assertEqual(detail["sizeSqft"], 850)
+
+    def test_sold_price_dict_and_flat(self):
+        detail = parse_detail_next_data(
+            {"props": {"pageProps": {"propertyData": {
+                "soldPrice": {"amount": 510000}}}}})
+        self.assertEqual(detail["soldPrice"], 510000)
+        detail2 = parse_detail_next_data(
+            {"props": {"pageProps": {"propertyData": {
+                "soldPrice": "£480,000"}}}})
+        self.assertEqual(detail2["soldPrice"], 480000)
+
+    def test_missing_detail_shape_is_empty_not_crash(self):
+        detail = parse_detail_html(_next_data_html(
+            {"props": {"pageProps": {}}}))
+        self.assertEqual(detail, {
+            "description": None, "priceHistory": [], "soldPrice": None,
+            "tenure": None, "sizeSqft": None,
+        })
+        detail2 = parse_detail_html("<html><body>no next data</body></html>")
+        self.assertEqual(detail2["priceHistory"], [])
+
+    def test_enrich_fills_only_empty_fields(self):
+        item = normalize_property(RM_PROP_A)
+        detail = {
+            "description": "Full description here.",
+            "priceHistory": [
+                {"date": "2026-09-01", "price": 600000, "label": None},
+                {"date": "2026-11-01", "price": 550000, "label": None},
+            ],
+            "soldPrice": 510000,
+            "tenure": "Leasehold",
+            "sizeSqft": 850,
+        }
+        enrich_from_detail(item, detail)
+        self.assertEqual(item["description"], "Full description here.")
+        self.assertEqual(item["originalPrice"], 600000)
+        self.assertEqual(item["soldPrice"], 510000)
+        self.assertEqual(item["tenure"], "Leasehold")
+        self.assertEqual(item["sizeSqft"], 850)
+        # List price is never overwritten by detail data.
+        self.assertEqual(item["price"], 550000)
+
+    def test_enrich_keeps_existing_tenure(self):
+        item = normalize_property({**RM_PROP_A, "tenure": "Freehold"})
+        enrich_from_detail(item, {
+            "description": None, "priceHistory": [], "soldPrice": None,
+            "tenure": "Leasehold", "sizeSqft": None,
+        })
+        self.assertEqual(item["tenure"], "Freehold")
+
+
+class TestIncremental(unittest.TestCase):
+    def _items(self):
+        return [normalize_property(RM_PROP_A),
+                normalize_property(RM_PROP_B)]
+
+    def test_first_run_all_new(self):
+        seen = {}
+        new_changed, changes = compute_new_or_changed(self._items(), seen)
+        self.assertEqual(len(new_changed), 2)
+        self.assertEqual(changes["12345678"], ("new", None))
+        self.assertEqual(seen["12345678"], 550000)
+
+    def test_second_run_nothing_new(self):
+        items = self._items()
+        seen = {}
+        compute_new_or_changed(items, seen)
+        new_changed, changes = compute_new_or_changed(self._items(), seen)
+        self.assertEqual(new_changed, [])
+        self.assertEqual(changes, {})
+
+    def test_price_change_detected(self):
+        seen = {}
+        compute_new_or_changed(self._items(), seen)
+        changed = normalize_property(
+            {**RM_PROP_A, "price": {"amount": 525000}})
+        new_changed, changes = compute_new_or_changed(
+            [changed, normalize_property(RM_PROP_B)], seen)
+        self.assertEqual(len(new_changed), 1)
+        self.assertEqual(new_changed[0]["id"], "12345678")
+        self.assertEqual(changes["12345678"], ("price_changed", 550000))
+        self.assertEqual(seen["12345678"], 525000)
+
+
+class TestNotifications(unittest.TestCase):
+    def _items(self):
+        return [normalize_property(RM_PROP_A),
+                normalize_property(RM_PROP_B)]
+
+    def test_slack_four_fields_only(self):
+        items = self._items()
+        changes = {"12345678": ("new", None),
+                   "87654321": ("price_changed", 750000)}
+        msgs = build_slack_messages(items, 2, None, "London", changes)
+        self.assertEqual(len(msgs), 1)
+        text = msgs[0]
+        self.assertIn("Rightmove Property Monitor: 2 new or price-changed listings", text)
+        self.assertIn("12345678", text)
+        self.assertIn("Camden High Street, London NW1", text)
+        self.assertIn("https://www.rightmove.co.uk/properties/12345678", text)
+        self.assertIn("— NEW", text)
+        self.assertIn("— Price changed", text)
+        # No prices in chat messages.
+        self.assertNotIn("550000", text)
+        self.assertNotIn("£550,000", text)
+
+    def test_telegram_html_format(self):
+        items = self._items()
+        changes = {"12345678": ("new", None),
+                   "87654321": ("price_changed", 750000)}
+        msgs = build_telegram_messages(items, 2, None, "London", changes)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("<b>Rightmove Property Monitor:", msgs[0])
+        self.assertIn('<a href="https://www.rightmove.co.uk/properties/12345678">',
+                      msgs[0])
+
+    def test_long_run_splits_without_dropping(self):
+        items = [normalize_property(
+            {**RM_PROP_A, "id": 10000000 + i,
+             "propertyUrl": f"/properties/{10000000 + i}",
+             "displayAddress": f"{i} Long Street Name, London NW1"})
+            for i in range(60)]
+        changes = {it["id"]: ("new", None) for it in items}
+        msgs = build_telegram_messages(items, 60, None, "London", changes)
+        self.assertGreater(len(msgs), 1)
+        joined = "\n".join(msgs)
+        for it in items:
+            self.assertIn(it["id"], joined)
+        for msg in msgs:
+            self.assertLessEqual(len(msg), 4096)
+
+    def test_webhook_payload_shape(self):
+        # The webhook posts full items with id first; covered by the
+        # send path, but the contract is asserted here on the record.
+        item = normalize_property(RM_PROP_A)
+        payload = {"source": "rightmove-property-monitor",
+                   "newOrChanged": 1, "total": 1, "items": [item]}
+        self.assertEqual(list(payload["items"][0].keys())[0], "id")
+        self.assertEqual(payload["items"][0]["price"], 550000)
+
+
+if __name__ == "__main__":
+    unittest.main()

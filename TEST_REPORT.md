@@ -1,0 +1,129 @@
+# Rightmove Property Monitor — Test Report (2026-11-28)
+
+Full-Actor development, workflow stages 0–6 only. Local code:
+`~/workspace/apify/rightmove-property-monitor/` (also on AWS at
+`/home/muse/rightmove-property-monitor/`, md5-verified copy).
+**GitHub repo does NOT exist yet** (user creates it later); no push,
+no Console import, no build, no publish, no Monetization, no pricing,
+no paid platform trial run.
+
+## What was built (stages 0–6)
+
+- Stage 0 — business problem: UK for-sale listing-price & price-drop
+  monitor for buyers/investors (new listings + price-change history +
+  drop alerts), not a "can scrape Rightmove" crawler. Suggested store
+  name: "Rightmove Property Price Monitor — New Listings & Price Drop
+  Alerts". For-sale only (BUY); rentals out of scope for v0.1.0.
+- Stage 1 — input/output contract frozen in `.actor/input_schema.json`
+  / `src/main.py::normalize_property` / README (same field order in all
+  three): 18 fields, id first: id, title, price, currency,
+  originalPrice, propertyType, bedrooms, bathrooms, sizeSqft, tenure,
+  location, listingUrl, imageUrl, images, priceHistory, soldPrice,
+  description, scrapedAt. Only `location` is required.
+- Stage 2 — skeleton: `src/main.py` (Camoufox + Apify Proxy,
+  `__NEXT_DATA__` parse -> normalize -> dedupe by id -> client-side
+  filter -> optional detail enrichment -> push; `maxItems` counted
+  AFTER dedupe/filter). Search URL with `index` pagination (0/24/48).
+  Location resolution: typeahead first, raw `locationIdentifier`
+  passthrough second, explicit `locationIdentifier` input override.
+- Stage 3 — anti-blocking: probe-verified route reused verbatim
+  (RESIDENTIAL/GB default, fixed proxy session, Unblocker fallback
+  with geoip=False + ignore_https_errors, 2048 MB in actor.json).
+- Stage 4 — AWS debugging: unit tests + schema validation run on AWS
+  (see below); live page load cannot run from AWS (no Proxy external
+  access) — that is the platform trial's job.
+- Stage 5 — tests: 65 unittest items, local + AWS (see below).
+- Stage 6 — code hosting: local + AWS copies only; GitHub repo not
+  yet created, nothing pushed.
+
+## Test results
+
+| Check | Result |
+|---|---|
+| `python -m py_compile` (main + tests) | OK |
+| `tests/test_logic.py` (65 tests, unittest) — local venv (`/tmp/rm-venv`, apify 4.3.0) | **65/65 OK** |
+| Same 65 tests on AWS (`/tmp/rea-probe-venv/bin/python`) | **65/65 OK** (md5 of `src/main.py`, `tests/test_logic.py`, both schemas verified identical local vs AWS before running) |
+| `npx -y apify-cli validate-schema` (no path — validates via actor.json refs), local | Input valid, **output valid**. (Note: validating the output file directly with a path mis-runs the *input* validator and errors on missing `schemaVersion` — known false positive, same as the Trustpilot / G2-Capterra / Rightmove probes; the no-path run is the correct check.) |
+
+Test coverage (65 items): proxy defaults (RESIDENTIAL/GB, Unblocker no
+country, caller values kept, proxyUrls bypass), Unblocker detection,
+launch kwargs (geoip on/off, proxy split), challenge detection
+(Varnish Error 54113, generic "Just a moment", real page clean), GBP
+parsing (£550,000 comma separator, bare numbers, POA -> None),
+`__NEXT_DATA__` extraction (2 listings + resultCount, empty
+properties -> 0, no tag, malformed JSON, nested-properties fallback),
+`resultCount` field location (primary + all 5 sibling candidates,
+first-candidate preference, bool is not a count, None when absent),
+`normalize_property` field order + values + listingUrl built from id,
+price history normalisation + originalPrice only on a drop, dedup
+(25-item page with a promoted repeat -> 24, cross-page repeat, id-less
+records kept), pagination (`index` 0/24/48, filters + sortType in URL,
+no sortType when empty), client-side filters (price bounds, bedrooms
+min, property type, missing price/type kept), location resolution
+(identifier regex, typeahead list + wrapped dict parsing, exact /
+prefix / contains / first pick), detail parsing (price history +
+tenure + size from candidate paths, soldPrice dict + flat string,
+missing shape -> empty not crash, enrich fills only empty fields,
+list price never overwritten), incremental (first run all new, second
+run nothing, price change detected with old price kept), notifications
+(Slack 4 fields only, no prices in chat, Telegram HTML format, 60-item
+run splits into several <= 4096-char messages with nothing dropped,
+webhook payload shape with id first).
+
+## NOT tested (cannot run from this VM — must be the platform trial)
+
+- Live page load (Camoufox + residential proxy): free-tier accounts
+  have no Proxy external access, so AWS cannot open the Apify proxy
+  tunnel. The live path is exactly what the Console trial is for.
+- The 6 unverified items listed in README ("尚未核实"): (1) the real
+  `resultCount` field name/position (probe trial returned null);
+  (2) sortType mapping 6/10/11; (3) `propertyTypes` / `minPrice` /
+  `maxPrice` / `minBedrooms` URL parameter names; (4) detail-page
+  `__NEXT_DATA__` key paths for price history / soldPrice / tenure /
+  floor area; (5) the typeahead endpoint
+  `/typeahead/uknostreet/<query>.json`; (6) the nature of the 25th
+  listing on a 24-per-page page (promoted repeat is a hypothesis —
+  dedup handles it either way, but the trial should confirm whether
+  the extra item is a duplicate id or a genuinely different property).
+- Notifications end-to-end (webhook/Slack/Telegram delivery) and the
+  incremental two-run sequence (resetState -> all new, repeat -> 0
+  new): unit-tested for format/chunking only; real delivery needs the
+  workflow stage-5 section-6 live check with the user's channels.
+- `fetchDetails` cost/time per listing on the platform (detail page
+  loads are the main cost driver; trial with maxItems 10 first).
+
+## Hard-spec compliance (pitfalls from earlier Actors)
+
+- No `"default"` on any array field in `input_schema.json` (verified by
+  script: array fields with a default = []); no `actor_input.setdefault`
+  anywhere in `main.py`. The only `setdefault()` calls are inside
+  `apply_proxy_defaults()` for the proxy sub-object (RESIDENTIAL group
+  / GB country, copied from the verified probe) — those are filled at
+  runtime, never rewritten by the platform into stored input.
+- `.actor/actor.json` references `./input_schema.json` and
+  `./output_schema.json`; output schema carries
+  `actorOutputSchemaVersion: 1`, dataset template
+  `{{links.apiDefaultDatasetUrl}}/items`.
+- Proxy via `Actor.create_proxy_configuration(actor_proxy_input=...)`;
+  Unblocker detection by `groups-UNBLOCKER` in the proxy username;
+  `geoip=False` + `ignore_https_errors` context on Unblocker.
+- Camoufox memory: `memoryMbytes: 2048` in `.actor/actor.json`
+  (also set 2048 MB in Run options at trial time — the Run-options
+  setting is what the probe runbook used).
+- No `Actor.charge` call and no `pay_per_event.json`: pricing is NOT
+  decided (workflow stage 11, out of scope for stages 0–6).
+
+## Next steps (for the parent / coordinator, stages 7+)
+
+1. User creates the private GitHub repo; push from AWS.
+2. Console (heralded_variety — lupine is capped until Dec 2): import
+   from Git, auto-build OFF (Manual builds) immediately, manual build
+   once, memory 2048 MB, run timeout 900 s.
+3. Trial run with `test-input.json` (London, 2 beds, £300k–£600k,
+   sortBy 6, maxItems 10, details on), once only, smallest scale.
+4. Verify, in order: 10 rows, id first column, no duplicate ids,
+   prices against the live pages, `priceHistory` / `originalPrice` /
+   `soldPrice` / `tenure` / `sizeSqft` empty-rate, and the 6
+   unverified items above — especially the real `resultCount` key,
+   the real `sortType` values, and whether the 25th listing is a
+   duplicate id.
