@@ -80,10 +80,18 @@ What is NOT verified yet (platform trial must confirm)
   returns empty/None when absent — detail fields are best-effort and
   the README says so. The trial must confirm the real keys.
 * The location typeahead endpoint
-  (``/typeahead/uknostreet/<query>.json``): widely used against
-  Rightmove, NOT verified from this environment. If it fails, the
-  Actor raises a clear error telling the buyer to pass a
-  ``locationIdentifier`` (e.g. ``REGION^87490``) directly.
+  (``/typeahead/uknostreet/<query>.json``): the endpoint itself is the
+  documented one and answers on a real browser (verified 2026-11-28
+  against a local fixture server through a real Chromium page, both
+  via ``page.context.request`` and via a same-origin in-page fetch).
+  What the 2026-11-28 Console trial hit was NOT the endpoint: the old
+  code ran ``fetch()`` from the fresh page's about:blank URL, whose
+  opaque origin fails CORS on every cross-origin fetch, so the run
+  died with a NetworkError before any page loaded. The fix queries
+  the endpoint via ``page.context.request`` first (no CORS, through
+  the run's proxy) and falls back to a same-origin fetch after
+  navigating to rightmove.co.uk. Live Rightmove confirmation is still
+  the platform trial's job.
 
 Scope note: this Actor covers property FOR SALE only (channel BUY).
 Rentals are a different search (different URL, weekly prices) and are
@@ -806,17 +814,40 @@ def pick_typeahead_suggestion(suggestions: list[dict], query: str) -> dict | Non
     return suggestions[0]
 
 
+def _pick_typeahead_from_payload(payload: str, location: str) -> dict | None:
+    """Parse a typeahead JSON body and pick the best suggestion.
+
+    Returns None when the payload parses but holds no suggestion
+    matching ``location`` (the caller turns that into a clear
+    no-match error instead of retrying the same endpoint).
+    """
+    return pick_typeahead_suggestion(
+        parse_typeahead_payload(json.loads(payload)), location
+    )
+
+
 async def resolve_location_identifier(page, location: str, location_identifier: str | None) -> str:
     """Area name -> Rightmove locationIdentifier.
 
     ``locationIdentifier`` input wins when given (the escape hatch
     when typeahead fails). A ``location`` that already looks like an
     identifier (``REGION^87490``) is used as-is. Otherwise the
-    Rightmove typeahead endpoint is fetched from inside the browser
-    (same origin, through the run's proxy) and the best suggestion is
-    picked. Raises ValueError with a usable hint when nothing
-    resolves — the run must fail loudly here, not silently search the
-    wrong area.
+    Rightmove typeahead endpoint is queried in two ways, in order:
+
+    1. Playwright's APIRequestContext (``page.context.request``) — a
+       plain HTTP request, not an in-page fetch, so it is not subject
+       to CORS and it runs through the run's proxy. This is the
+       primary path.
+    2. Same-origin in-page fetch: navigate to rightmove.co.uk first,
+       then ``fetch()`` from the page. The pre-fix code fetched from
+       the fresh page's about:blank URL, whose opaque origin makes
+       every cross-origin fetch fail CORS (Firefox: "NetworkError
+       when attempting to fetch resource") — that is what killed the
+       2026-11-28 trial run before any search page loaded, and it
+       would fail on every run no matter how good the proxy is.
+
+    Raises ValueError with a usable hint when nothing resolves — the
+    run must fail loudly here, not silently search the wrong area.
     """
     if location_identifier and location_identifier.strip():
         return location_identifier.strip()
@@ -829,7 +860,48 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
     if is_location_identifier(location):
         return location
     url = TYPEAHEAD_URL.format(query=quote(location))
+    errors: list[str] = []
+
+    # Path 1: APIRequestContext — no CORS, through the run's proxy.
+    api_request = getattr(getattr(page, "context", None), "request", None)
+    if api_request is not None:
+        try:
+            response = await api_request.get(
+                url,
+                headers={
+                    "Accept": "application/json",
+                    "Referer": BASE + "/",
+                },
+            )
+            if response.ok:
+                picked = _pick_typeahead_from_payload(
+                    await response.text(), location
+                )
+                if picked is not None:
+                    Actor.log.info(
+                        "Area '%s' resolved to %s (%s)",
+                        location, picked["locationIdentifier"],
+                        picked.get("displayName"),
+                    )
+                    return picked["locationIdentifier"]
+                raise ValueError(
+                    f"Rightmove typeahead returned no area matching '{location}'. "
+                    "Pass locationIdentifier directly instead, e.g. 'REGION^87490'."
+                )
+            errors.append(f"API request: typeahead HTTP {response.status}")
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - fall through to path 2
+            errors.append(
+                f"API request: {type(exc).__name__}: {exc}"
+            )
+
+    # Path 2: same-origin fetch after navigating to the site. Only
+    # reached when path 1 is unavailable or failed; a 403/empty page
+    # here still leaves a same-origin fetch usable, and the page is
+    # re-navigated to the search URL right after resolution anyway.
     try:
+        await page.goto(BASE + "/", wait_until="domcontentloaded", timeout=60000)
         payload = await page.evaluate(
             """async (url) => {
                 const r = await fetch(url, {headers: {'Accept': 'application/json'}});
@@ -837,25 +909,29 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
             }""",
             url,
         )
-        suggestions = parse_typeahead_payload(json.loads(payload))
-    except Exception as exc:  # noqa: BLE001 - typeahead is best-effort
-        raise ValueError(
-            f"Could not resolve area '{location}' via Rightmove typeahead "
-            f"({type(exc).__name__}: {exc}). Pass locationIdentifier "
-            "directly instead, e.g. 'REGION^87490' for London "
-            "(find it in a Rightmove search URL in your browser)."
-        ) from exc
-    picked = pick_typeahead_suggestion(suggestions, location)
-    if picked is None:
+        picked = _pick_typeahead_from_payload(payload, location)
+        if picked is not None:
+            Actor.log.info(
+                "Area '%s' resolved to %s (%s)",
+                location, picked["locationIdentifier"],
+                picked.get("displayName"),
+            )
+            return picked["locationIdentifier"]
         raise ValueError(
             f"Rightmove typeahead returned no area matching '{location}'. "
             "Pass locationIdentifier directly instead, e.g. 'REGION^87490'."
         )
-    Actor.log.info(
-        "Area '%s' resolved to %s (%s)",
-        location, picked["locationIdentifier"], picked.get("displayName"),
+    except ValueError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - reported in the final error
+        errors.append(f"same-origin fetch: {type(exc).__name__}: {exc}")
+
+    raise ValueError(
+        f"Could not resolve area '{location}' via Rightmove typeahead "
+        f"({'; '.join(errors) if errors else 'no fetch path available'}). "
+        "Pass locationIdentifier directly instead, e.g. 'REGION^87490' for London "
+        "(find it in a Rightmove search URL in your browser)."
     )
-    return picked["locationIdentifier"]
 
 
 # ---------------------------------------------------------------------------

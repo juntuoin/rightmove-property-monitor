@@ -3,6 +3,7 @@ only — the live browser path can only run on the Apify platform).
 
 Run: python -m unittest discover -s tests -v
 """
+import asyncio
 import json
 import os
 import sys
@@ -35,6 +36,7 @@ from src.main import (  # noqa: E402
     passes_filters,
     pick_typeahead_suggestion,
     price_of_listing,
+    resolve_location_identifier,
 )
 
 RM_BLOCKED = (
@@ -472,6 +474,147 @@ class TestLocationResolution(unittest.TestCase):
         picked = pick_typeahead_suggestion(suggestions, "London")
         self.assertEqual(picked["locationIdentifier"], "REGION^2")
         self.assertIsNone(pick_typeahead_suggestion([], "London"))
+
+
+LONDON_TYPEAHEAD_PAYLOAD = json.dumps([
+    {"locationIdentifier": "REGION^87490",
+     "displayName": "London, Greater London"},
+    {"locationIdentifier": "REGION^92824",
+     "displayName": "Central London, Greater London"},
+])
+
+
+class _FakeAPIResponse:
+    """Stand-in for Playwright's APIResponse (``ok`` + async ``text``)."""
+
+    def __init__(self, status, text):
+        self.status = status
+        self._text = text
+
+    @property
+    def ok(self):
+        return 200 <= self.status < 300
+
+    async def text(self):
+        return self._text
+
+
+class _FakeAPIRequest:
+    """Stand-in for ``page.context.request`` (async ``get``)."""
+
+    def __init__(self, response=None, exc=None):
+        self.response = response
+        self.exc = exc
+        self.calls = []
+
+    async def get(self, url, headers=None):
+        self.calls.append((url, headers or {}))
+        if self.exc is not None:
+            raise self.exc
+        return self.response
+
+
+class _FakePage:
+    """Minimal Playwright page: context.request + goto + evaluate."""
+
+    def __init__(self, api_request=None, evaluate_payload=None,
+                 evaluate_exc=None):
+        self.context = (
+            type("Ctx", (), {"request": api_request})()
+            if api_request is not None else None
+        )
+        self._evaluate_payload = evaluate_payload
+        self._evaluate_exc = evaluate_exc
+        self.goto_calls = []
+        self.evaluate_calls = []
+
+    async def goto(self, url, wait_until=None, timeout=None):
+        self.goto_calls.append(url)
+
+    async def evaluate(self, script, arg=None):
+        self.evaluate_calls.append((script, arg))
+        if self._evaluate_exc is not None:
+            raise self._evaluate_exc
+        return self._evaluate_payload
+
+
+class TestResolveLocationIdentifier(unittest.TestCase):
+    """resolve_location_identifier against fake pages.
+
+    Covers the 2026-11-28 trial failure: the old code ran fetch()
+    from a fresh about:blank page, which fails CORS on every run
+    (Firefox: "NetworkError when attempting to fetch resource").
+    The fix queries via page.context.request first and falls back to
+    a same-origin fetch after navigating to the site.
+    """
+
+    def _resolve(self, page, location="London", location_identifier=None):
+        return asyncio.run(resolve_location_identifier(
+            page, location, location_identifier))
+
+    def test_london_resolves_via_api_request(self):
+        page = _FakePage(api_request=_FakeAPIRequest(
+            response=_FakeAPIResponse(200, LONDON_TYPEAHEAD_PAYLOAD)))
+        self.assertEqual(self._resolve(page), "REGION^87490")
+        url, headers = page.context.request.calls[0]
+        self.assertEqual(
+            url, "https://www.rightmove.co.uk/typeahead/uknostreet/London.json")
+        self.assertEqual(headers.get("Accept"), "application/json")
+        self.assertEqual(page.goto_calls, [])  # no navigation needed
+
+    def test_falls_back_to_same_origin_fetch_when_api_request_raises(self):
+        page = _FakePage(
+            api_request=_FakeAPIRequest(exc=RuntimeError("boom")),
+            evaluate_payload=LONDON_TYPEAHEAD_PAYLOAD)
+        self.assertEqual(self._resolve(page), "REGION^87490")
+        self.assertEqual(page.goto_calls, ["https://www.rightmove.co.uk/"])
+        self.assertEqual(len(page.evaluate_calls), 1)
+
+    def test_api_http_403_then_fallback_succeeds(self):
+        page = _FakePage(
+            api_request=_FakeAPIRequest(
+                response=_FakeAPIResponse(403, "<html>Forbidden</html>")),
+            evaluate_payload=LONDON_TYPEAHEAD_PAYLOAD)
+        self.assertEqual(self._resolve(page), "REGION^87490")
+
+    def test_no_match_raises_clear_error(self):
+        # Empty suggestion list: pick_typeahead_suggestion returns
+        # None. (A non-empty list falls back to its first entry by
+        # design — the endpoint already ranks by relevance — so the
+        # no-match error only triggers on an empty result.)
+        page = _FakePage(api_request=_FakeAPIRequest(
+            response=_FakeAPIResponse(200, "[]")))
+        with self.assertRaises(ValueError) as ctx:
+            self._resolve(page)
+        self.assertIn("no area matching 'London'", str(ctx.exception))
+        self.assertIn("locationIdentifier", str(ctx.exception))
+
+    def test_both_paths_fail_raises_clear_error_with_both_causes(self):
+        # Mimics the trial: in-page fetch from about:blank rejects
+        # (Firefox reports it as a NetworkError).
+        page = _FakePage(
+            api_request=_FakeAPIRequest(exc=ConnectionError("boom")),
+            evaluate_exc=TypeError(
+                "NetworkError when attempting to fetch resource."))
+        with self.assertRaises(ValueError) as ctx:
+            self._resolve(page)
+        msg = str(ctx.exception)
+        self.assertIn("Could not resolve area 'London'", msg)
+        self.assertIn("locationIdentifier", msg)
+        self.assertIn("API request", msg)
+        self.assertIn("same-origin fetch", msg)
+        self.assertIn("NetworkError", msg)
+
+    def test_explicit_identifier_and_raw_identifier_skip_fetch(self):
+        api_request = _FakeAPIRequest(
+            response=_FakeAPIResponse(200, LONDON_TYPEAHEAD_PAYLOAD))
+        page = _FakePage(api_request=api_request)
+        self.assertEqual(
+            self._resolve(page, location_identifier="REGION^904"),
+            "REGION^904")
+        self.assertEqual(self._resolve(page, location="REGION^87490"),
+                         "REGION^87490")
+        self.assertEqual(api_request.calls, [])
 
 
 class TestDetailParsing(unittest.TestCase):

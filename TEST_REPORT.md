@@ -36,16 +36,58 @@ no paid platform trial run.
 - Stage 6 — code hosting: local + AWS copies only; GitHub repo not
   yet created, nothing pushed.
 
+## 2026-11-28 Console trial failure + fix (typeahead CORS)
+
+Trial (heralded_variety, Actor oziyc6hE8fHyFJFxA, test-input.json
+London) **Failed** before any search page loaded:
+`ValueError: Could not resolve area 'London' via Rightmove typeahead`
+(`resolve_location_identifier`, `main.py`, Playwright `page.evaluate`
+raising NetworkError).
+
+**Root cause (not the endpoint, not the proxy):** the old code ran
+`fetch()` from the fresh page's `about:blank` URL, whose opaque
+origin makes every cross-origin fetch fail CORS — Rightmove sends no
+`Access-Control-Allow-Origin` on `/typeahead/uknostreet/*.json`, so
+the browser rejects the response and the promise rejects (Firefox:
+"NetworkError when attempting to fetch resource"). Deterministic on
+every run, regardless of proxy quality. Reproduced locally on AWS
+with a real Chromium page against a fixture server serving the
+typeahead JSON with no CORS headers: about:blank `evaluate(fetch)`
+-> `TypeError: Failed to fetch`; the same payload via
+`page.context.request.get` -> HTTP 200; after `page.goto(origin)`,
+in-page fetch -> 200. (Direct `requests` to the live endpoint from a
+datacenter IP returns Varnish 403 Error 54113 — edge-blocking of
+datacenter IPs, unrelated to this failure; the Actor runs through
+the residential proxy.)
+
+**Fix (`src/main.py::resolve_location_identifier`, + helper
+`_pick_typeahead_from_payload`):** two fetch paths, in order.
+1. Primary: Playwright `page.context.request.get` (plain HTTP
+   request, no CORS, through the run's proxy) with
+   `Accept: application/json` + `Referer: https://www.rightmove.co.uk/`;
+   non-2xx is recorded and falls through.
+2. Fallback: `page.goto(BASE + "/")` first, then the same-origin
+   in-page `fetch()` (the old code, now valid because the page is on
+   rightmove.co.uk).
+A valid payload with no matching area raises immediately (no point
+retrying the same endpoint). When both paths fail, the ValueError
+names both attempts and still tells the buyer to pass
+`locationIdentifier` directly (e.g. `REGION^87490` for London).
+`REGION^87490` for London is independently confirmed (ReefAPI live
+measurement 2026-08-27). Module docstring updated with the same
+note. No schema change; no array `default` anywhere (re-checked).
+
 ## Test results
 
 | Check | Result |
 |---|---|
 | `python -m py_compile` (main + tests) | OK |
-| `tests/test_logic.py` (65 tests, unittest) — local venv (`/tmp/rm-venv`, apify 4.3.0) | **65/65 OK** |
-| Same 65 tests on AWS (`/tmp/rea-probe-venv/bin/python`) | **65/65 OK** (md5 of `src/main.py`, `tests/test_logic.py`, both schemas verified identical local vs AWS before running) |
+| `tests/test_logic.py` (71 tests, unittest) — local venv (`/tmp/rm-venv`, apify 4.3.0) | **71/65+6 OK** (65 original + 6 new `TestResolveLocationIdentifier`) |
+| Same 71 tests on AWS (`/tmp/rea-probe-venv/bin/python`) | **71/71 OK** (md5 of `src/main.py`, `tests/test_logic.py` verified identical local vs AWS before running) |
+| Fixed `resolve_location_identifier` vs local fixture server, real Chromium page (AWS, `/tmp/rm-verify/verify_fix.py`, not part of the committed suite) | **3/3 OK**: primary `context.request` -> `REGION^87490`; fallback (request forced to fail, real `goto` + same-origin fetch) -> `REGION^87490`; raw `REGION^87490` passthrough |
 | `npx -y apify-cli validate-schema` (no path — validates via actor.json refs), local | Input valid, **output valid**. (Note: validating the output file directly with a path mis-runs the *input* validator and errors on missing `schemaVersion` — known false positive, same as the Trustpilot / G2-Capterra / Rightmove probes; the no-path run is the correct check.) |
 
-Test coverage (65 items): proxy defaults (RESIDENTIAL/GB, Unblocker no
+Test coverage (71 items): proxy defaults (RESIDENTIAL/GB, Unblocker no
 country, caller values kept, proxyUrls bypass), Unblocker detection,
 launch kwargs (geoip on/off, proxy split), challenge detection
 (Varnish Error 54113, generic "Just a moment", real page clean), GBP
@@ -68,7 +110,16 @@ list price never overwritten), incremental (first run all new, second
 run nothing, price change detected with old price kept), notifications
 (Slack 4 fields only, no prices in chat, Telegram HTML format, 60-item
 run splits into several <= 4096-char messages with nothing dropped,
-webhook payload shape with id first).
+webhook payload shape with id first), **plus 6 new
+`TestResolveLocationIdentifier` (fake-page, async): London resolves
+to `REGION^87490` via `page.context.request` with the exact typeahead
+URL + JSON Accept header and no navigation; API-request failure falls
+back to same-origin fetch after `goto https://www.rightmove.co.uk/`;
+API HTTP 403 then fallback succeeds; empty suggestions raise a clear
+no-match ValueError naming `locationIdentifier`; both paths failing
+raises a ValueError naming both attempts (incl. the trial's
+NetworkError text); explicit `locationIdentifier` / raw `REGION^…`
+passthrough never touches the network.**
 
 ## NOT tested (cannot run from this VM — must be the platform trial)
 
@@ -81,10 +132,15 @@ webhook payload shape with id first).
   `maxPrice` / `minBedrooms` URL parameter names; (4) detail-page
   `__NEXT_DATA__` key paths for price history / soldPrice / tenure /
   floor area; (5) the typeahead endpoint
-  `/typeahead/uknostreet/<query>.json`; (6) the nature of the 25th
-  listing on a 24-per-page page (promoted repeat is a hypothesis —
-  dedup handles it either way, but the trial should confirm whether
-  the extra item is a duplicate id or a genuinely different property).
+  `/typeahead/uknostreet/<query>.json` **against live Rightmove**
+  (endpoint + both fetch paths verified 2026-11-28 against a local
+  fixture server through a real Chromium page — see the fix section
+  above; the live-site answer through the residential proxy is still
+  the re-trial's job, now unblocked from the CORS failure); (6) the
+  nature of the 25th listing on a 24-per-page page (promoted repeat
+  is a hypothesis — dedup handles it either way, but the trial should
+  confirm whether the extra item is a duplicate id or a genuinely
+  different property).
 - Notifications end-to-end (webhook/Slack/Telegram delivery) and the
   incremental two-run sequence (resetState -> all new, repeat -> 0
   new): unit-tested for format/chunking only; real delivery needs the
@@ -121,6 +177,9 @@ webhook payload shape with id first).
    once, memory 2048 MB, run timeout 900 s.
 3. Trial run with `test-input.json` (London, 2 beds, £300k–£600k,
    sortBy 6, maxItems 10, details on), once only, smallest scale.
+   **Re-trial after the 2026-11-28 typeahead fix: rebuild from the
+   new commit first; the run should now pass location resolution and
+   reach the search pages.**
 4. Verify, in order: 10 rows, id first column, no duplicate ids,
    prices against the live pages, `priceHistory` / `originalPrice` /
    `soldPrice` / `tenure` / `sizeSqft` empty-rate, and the 6
