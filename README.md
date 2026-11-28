@@ -50,19 +50,21 @@ v0.1.0 不做。
 必填二选一：`location` 或 `locationIdentifier`（给一个即可；两个都给
 时 `locationIdentifier` 赢）。其余全是选填：
 
-- 内置映射（Round 3 建、Round 4 扩到 12 个、Round 5 加 Leeds 到 13 个，2026-11-28）：London →
+- 内置映射（Round 3 建、Round 4 扩到 12 个、Round 5 加 Leeds 到 13 个、Round 6 加 York 到 14 个，2026-11-28）：London →
   `REGION^87490`、Bristol → `REGION^219`、Camden Town → `REGION^85262`、
   Manchester → `REGION^904`、Manchester City Centre → `REGION^94019`、
   Birmingham → `REGION^162`、Edinburgh → `REGION^475`、Glasgow →
   `REGION^550`、Glasgow City Centre → `REGION^93616`、Leeds → `REGION^787`、
   Leeds City Centre → `REGION^96885`、Liverpool → `REGION^813`、Liverpool City Centre →
-  `REGION^94022`。每个值均来自实测、真实 Rightmove 搜索 URL 或 LOS typeahead
+  `REGION^94022`、York → `REGION^1498`。每个值均来自实测、真实 Rightmove 搜索 URL 或 LOS typeahead
   实测回包（见 `src/main.py::KNOWN_LOCATION_IDENTIFIERS` 注释），填城市名即直接用，
   不走 typeahead —— 即使两个 typeahead 端点都 403 也能跑。注意：Leeds
   （`REGION^787`，Round 5，2026-11-28 UNBLOCKER 下 LOS 回的是 XML
   `<TypeaheadDTO><matches><matches><id>787</id><type>REGION</type>
   <displayName>Leeds, West Yorkshire</displayName>`）和 Leeds City Centre
-  （`REGION^96885`）是两个不同区域，别混淆；"Edinburgh, City Of"
+  （`REGION^96885`）是两个不同区域，别混淆；York（`REGION^1498`，Round 6，
+  2026-11-28 UNBLOCKER 下 LOS typeahead 实测回包
+  `<displayName>York, North Yorkshire</displayName>`）也是同一路数进的映射；"Edinburgh, City Of"
   （`REGION^61464`，议会区）也没进，与 Edinburgh 市（`REGION^475`）
   是两个不同区域。其他城市仍走 typeahead；typeahead 全失败时直接传
   identifier，或把 `apifyProxyGroups` 切到 `["UNBLOCKER"]` 再跑。
@@ -79,7 +81,15 @@ v0.1.0 不做。
   priceHistory 全空的原因，下一轮试跑看这两行日志就能定性，不用再猜。
   Round 5 之前加载失败的那行只有 outcome、没有诊断字段（构建 0.0.5 的
   10 条全是 `detail_load_failed` + goto 报错原文），现在失败分支也记
-  同样字段（`next_data=False`、空 history 字段、`parsed=0`）。
+  同样字段（`next_data=False`、空 history 字段、`parsed=0`）。**诊断只在
+  运行日志里，不在数据集行里**（Round 6 代码核实：`diagnose_detail_page` /
+  `_failed_detail_diagnosis` 的字典只传给 `log(_format_detail_log(...))`，
+  `normalize_property` / `enrich_from_detail` 从不把诊断键写进输出行，
+  所以数据集 18 字段里没有 `detailOutcome` / `failureClass` 这类字段；
+  每轮汇总计数 `detailsAttempted / detailsLoaded / detailsFailed …`
+  在运行返回的 summary 对象里，不在行里）。Round 6 失败行再多记浏览器
+  存活探针（`browser_alive=…`, `page_closed=…`），下一轮日志能分清浏览
+  器死了还是只有页面死了。
   详情解析另加递归回退：价格历史不在候选键路径下时，全文搜
   `__NEXT_DATA__` 里任何能归一化出带价条目的 history 列表。
 

@@ -20,6 +20,7 @@ from src.main import (  # noqa: E402
     KNOWN_LOCATION_IDENTIFIERS,
     TYPEAHEAD_API_TIMEOUT_MS,
     _camoufox_launch_kwargs,
+    _browser_liveness,
     _challenge_present,
     _failed_detail_diagnosis,
     _format_detail_log,
@@ -816,8 +817,10 @@ class TestKnownLocationIdentifiers(unittest.TestCase):
         # unknown examples move to cities with no confirmed value:
         # York and Sheffield. (Round 5: plain "Leeds" IS mapped
         # now — REGION^787 from the LOS XML response — so it no
-        # longer belongs in this list.)
-        self.assertIsNone(lookup_known_location_identifier("York"))
+        # longer belongs in this list. Round 6: plain "York" IS
+        # mapped now — REGION^1498 from the 2026-11-28 UNBLOCKER
+        # LOS XML response — so it no longer belongs here either.
+        # Sheffield is the remaining unmapped example.)
         self.assertIsNone(lookup_known_location_identifier("Sheffield"))
         self.assertIsNone(lookup_known_location_identifier(""))
         self.assertIsNone(lookup_known_location_identifier(None))
@@ -856,14 +859,16 @@ class TestKnownLocationIdentifiers(unittest.TestCase):
             "REGION^904")
 
     def test_unknown_city_still_goes_to_typeahead(self):
-        # "York" is deliberately NOT in the map, so it still
+        # "Sheffield" is deliberately NOT in the map, so it still
         # exercises the typeahead path. (Round 5: this used to
-        # exercise "Leeds" — Leeds is mapped now, REGION^787.)
+        # exercise "Leeds" — Leeds is mapped now, REGION^787.
+        # Round 6: it then exercised "York" — York is mapped now,
+        # REGION^1498.)
         page = _FakePage(api_request=_FakeAPIRequest(
             response=_FakeAPIResponse(200, json.dumps({"matches": [
                 {"type": "REGION", "id": 123,
-                 "displayName": "York, North Yorkshire"}]}))))
-        self.assertEqual(self._resolve(page, location="York"), "REGION^123")
+                 "displayName": "Sheffield, South Yorkshire"}]}))))
+        self.assertEqual(self._resolve(page, location="Sheffield"), "REGION^123")
 
     def test_empty_location_and_no_identifier_raises(self):
         page = _FakePage(api_request=None)
@@ -959,9 +964,10 @@ class TestKnownLocationIdentifiersRound4(unittest.TestCase):
     value here is guessed.
     """
 
-    def test_map_has_thirteen_entries_all_region_digits_format(self):
-        # Round 4: 12 entries; round 5 adds Leeds (REGION^787) -> 13.
-        self.assertEqual(len(KNOWN_LOCATION_IDENTIFIERS), 13)
+    def test_map_has_fourteen_entries_all_region_digits_format(self):
+        # Round 4: 12 entries; round 5 adds Leeds (REGION^787) ->
+        # 13; round 6 adds York (REGION^1498) -> 14.
+        self.assertEqual(len(KNOWN_LOCATION_IDENTIFIERS), 14)
         for key, value in KNOWN_LOCATION_IDENTIFIERS.items():
             with self.subTest(city=key):
                 # Same format as the three round-3 entries:
@@ -1008,11 +1014,36 @@ class TestKnownLocationIdentifiersRound4(unittest.TestCase):
         self.assertEqual(page.context.request.calls, [])
         self.assertEqual(page.goto_calls, [])
 
+    def test_york_resolves_from_map_with_no_network(self):
+        # Round 6: plain "York" REGION^1498, from the 2026-11-28
+        # UNBLOCKER LOS typeahead XML response ("York, North
+        # Yorkshire") — the build 0.0.6 re-trial proved the
+        # typeahead path parses it, so it joins the map and must
+        # resolve with zero network use, like Leeds in round 5.
+        self.assertEqual(
+            lookup_known_location_identifier("York"), "REGION^1498")
+        page = _FakePage(
+            api_request=_FakeAPIRequest(exc=RuntimeError("must not be called")),
+            evaluate_exc=RuntimeError("must not be called"),
+        )
+        resolved = asyncio.run(resolve_location_identifier(
+            page, "York", None))
+        self.assertEqual(resolved, "REGION^1498")
+        self.assertEqual(page.context.request.calls, [])
+        self.assertEqual(page.goto_calls, [])
+
 
 LEEDS_TYPEAHEAD_XML = (
     "<TypeaheadDTO><matches><matches><id>787</id><type>REGION</type>"
     "<displayName>Leeds, West Yorkshire</displayName>"
     "<county>West Yorkshire</county><country>England</country>"
+    "</matches></matches></TypeaheadDTO>"
+)
+
+YORK_TYPEAHEAD_XML = (
+    "<TypeaheadDTO><matches><matches><id>1498</id><type>REGION</type>"
+    "<displayName>York, North Yorkshire</displayName>"
+    "<county>North Yorkshire</county><country>England</country>"
     "</matches></matches></TypeaheadDTO>"
 )
 
@@ -1117,6 +1148,20 @@ class TestTypeaheadXmlRound5(unittest.TestCase):
         self.assertEqual(page.context.request.calls, [])
         self.assertEqual(page.goto_calls, [])
 
+    def test_parse_body_york_xml_returns_region_1498(self):
+        # Round 6: the real 2026-11-28 UNBLOCKER response fragment
+        # for York (only the York entry; the live body carried
+        # further matches) — the build 0.0.6 re-trial parsed
+        # REGION^1498 out of it, which is what puts York in the
+        # map. Same shape as the Leeds fragment in round 5.
+        parsed = _parse_typeahead_body(
+            YORK_TYPEAHEAD_XML, source="probe", status=200,
+            content_type="application/xhtml+xml")
+        self.assertEqual(parsed, [{
+            "locationIdentifier": "REGION^1498",
+            "displayName": "York, North Yorkshire",
+        }])
+
     def test_leeds_and_leeds_city_centre_are_different_areas(self):
         # Both stay in the map, never merged: Leeds REGION^787
         # (LOS XML, round 5) vs Leeds City Centre REGION^96885
@@ -1131,21 +1176,23 @@ class TestTypeaheadXmlRound5(unittest.TestCase):
             lookup_known_location_identifier("Leeds City Centre"))
 
     def test_unmapped_city_resolves_via_los_xml_typeahead(self):
-        # Full resolver path with an XML answer: "York" is unmapped,
-        # the LOS endpoint returns TypeaheadDTO XML (fixture id —
-        # only the plumbing is under test here, not York's real id).
+        # Full resolver path with an XML answer: "Sheffield" is
+        # unmapped, the LOS endpoint returns TypeaheadDTO XML
+        # (fixture id — only the plumbing is under test here, not
+        # Sheffield's real id). (Round 6: this used to exercise
+        # "York" — York is mapped now, REGION^1498.)
         page = _FakePage(api_request=_FakeAPIRequest(by_url={
             "https://los.rightmove.co.uk/typeahead"
-            "?query=York&limit=10&exclude=STREET": _FakeAPIResponse(
+            "?query=Sheffield&limit=10&exclude=STREET": _FakeAPIResponse(
                 200,
                 "<TypeaheadDTO><matches><matches><id>999</id>"
                 "<type>REGION</type>"
-                "<displayName>York, North Yorkshire</displayName>"
+                "<displayName>Sheffield, South Yorkshire</displayName>"
                 "</matches></matches></TypeaheadDTO>",
                 {"content-type": "application/xhtml+xml"}),
         }))
         resolved = asyncio.run(resolve_location_identifier(
-            page, "York", None))
+            page, "Sheffield", None))
         self.assertEqual(resolved, "REGION^999")
 
     def test_warmed_retry_timeout_named_in_failure(self):
@@ -1236,6 +1283,60 @@ class TestDetailFailureDiagnosisRound5(unittest.TestCase):
             "detail 12345678: detail_no_next_data "
             "(next_data=False, history_keys=[], history_lists=0, "
             "raw_entries=0, parsed=0)")
+
+
+class TestBrowserLivenessRound6(unittest.TestCase):
+    """Round 6: a failed detail load logs whether the browser is
+    still alive — the build 0.0.6 re-trial died 10/10 with
+    TargetClosedError and the log could not say whether the
+    browser itself was dead or only the page. ``_browser_liveness``
+    is a read-only probe (``is_connected`` / ``is_closed`` are
+    sync Playwright state reads, never a navigation) and must
+    never raise, so a dead browser cannot turn a diagnosis line
+    into a second failure."""
+
+    class _FakeBrowser:
+        def __init__(self, connected=True, exc=None):
+            self._connected = connected
+            self._exc = exc
+
+        def is_connected(self):
+            if self._exc is not None:
+                raise self._exc
+            return self._connected
+
+    class _FakePageState:
+        def __init__(self, closed=False, exc=None):
+            self._closed = closed
+            self._exc = exc
+
+        def is_closed(self):
+            if self._exc is not None:
+                raise self._exc
+            return self._closed
+
+    def test_alive_browser_open_page(self):
+        self.assertEqual(
+            _browser_liveness(
+                self._FakeBrowser(connected=True),
+                self._FakePageState(closed=False)),
+            "browser_alive=true, page_closed=false")
+
+    def test_dead_browser_closed_page(self):
+        # The TargetClosedError case the 0.0.6 trial hit: both
+        # probes agree the browser is gone.
+        self.assertEqual(
+            _browser_liveness(
+                self._FakeBrowser(connected=False),
+                self._FakePageState(closed=True)),
+            "browser_alive=false, page_closed=true")
+
+    def test_raising_probes_report_unknown_never_raise(self):
+        self.assertEqual(
+            _browser_liveness(
+                self._FakeBrowser(exc=RuntimeError("browser gone")),
+                self._FakePageState(exc=RuntimeError("page gone"))),
+            "browser_alive=unknown, page_closed=unknown")
 
 
 class TestDetailDiagnosis(unittest.TestCase):

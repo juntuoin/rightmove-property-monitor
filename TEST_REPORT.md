@@ -562,3 +562,95 @@ TargetClosedError deaths are a browser/context-level problem the
 round-5 logging only diagnoses, it does not fix); whether the
 UNBLOCKER group resolves an unmapped city end-to-end now that
 XML parses; any city beyond the 13 mapped ones.
+
+## Round 6 — York joins the map, diagnosis location verified (log-only), detail-failure lines gain a browser-liveness probe (2026-11-28)
+
+Platform re-trial after round 5 (rebuild 0.0.6), three runs:
+
+- London, Leeds, York: each Succeeded, 10 rows — but detail
+  loads died 10/10 on every station with the same
+  TargetClosedError as build 0.0.5 (`Page.goto` /
+  `Page.wait_for_timeout` / `Page.title`: page closed), so
+  `priceHistory` is still empty on all 30 rows. The York run
+  (UNBLOCKER) proved the unmapped-city typeahead path works: it
+  parsed REGION^1498 ("York, North Yorkshire") out of the LOS
+  TypeaheadDTO XML answer, with no XML error in the log.
+
+**Verification (task 2 — diagnosis is log-only, confirmed from
+the code, not assumed):**
+
+- `diagnose_detail_page` / `_failed_detail_diagnosis` dicts are
+  passed ONLY to `log(_format_detail_log(...))` — three call
+  sites in `run_browser` (loaded branch, not-real/challenge
+  branch, `except` branch). No other consumer exists.
+- `normalize_property` builds the row from exactly 18 fields
+  (id, title, price, currency, originalPrice, propertyType,
+  bedrooms, bathrooms, sizeSqft, tenure, location, listingUrl,
+  imageUrl, images, priceHistory, soldPrice, description,
+  scrapedAt) — no diagnosis key. `enrich_from_detail` merges
+  only description / priceHistory / originalPrice / soldPrice /
+  tenure / sizeSqft. The dataset row therefore carries no
+  `detailOutcome` / `failureClass` field; the re-trial worker's
+  JSON-view check (no such fields in any row) matches the code.
+- The per-run summary counts (detailsAttempted / detailsLoaded /
+  detailsWithHistory / detailsNoHistory / detailsParseMissed /
+  detailsNoNextData / detailsFailed) live in the run's returned
+  summary object, not in the rows.
+- The round-5 wording "failed rows carry all 8 diagnosis
+  fields" meant LOG lines, never dataset rows — README.md and
+  this report now say so explicitly ("diagnosis is in the run
+  log only, not in dataset rows"). No dataset field was added:
+  the log line plus the run summary already answer the
+  diagnosis, and adding a field would change the output shape
+  for no new information.
+
+**Detail-death check (task 3 — no premature close in our code):**
+
+- There is no `_load_detail_page`: details load through the
+  same `_load_real_page` as search pages, sequentially, on ONE
+  shared `page` — plain `for` loop, no `asyncio.gather`, no
+  semaphore, no concurrency at all. `page.close()` /
+  `context.close()` run only in the `finally` after the whole
+  run. No code path closes the page or context mid-loop, so the
+  TargetClosedError deaths are a browser/context-level problem
+  (same as Zillow's), not a premature close here.
+- No fix is guessed here: no rebuild, no retry, no concurrency
+  change. The Zillow-side browser-death investigation owns the
+  generic fix; anything reusable from it waits for the
+  coordinator's sync.
+- Diagnostic-only addition: `_browser_liveness(browser, page)`
+  — sync Playwright state reads (`browser.is_connected()` /
+  `page.is_closed()`), never a navigation, never raising (a
+  failed probe reports "unknown"). The detail `except` branch
+  now logs `(...; browser_alive=<bool|unknown>,
+  page_closed=<bool|unknown>)` after the exception, so the next
+  trial's log can tell a dead browser from a dead page.
+
+**Fix (round 6):**
+
+- Map 13 -> 14: York `REGION^1498`, sourced from the 2026-11-28
+  UNBLOCKER LOS typeahead XML response (id 1498, REGION,
+  "York, North Yorkshire"). `input_schema.json` location
+  description lists York now.
+- `_browser_liveness` + the `except`-branch suffix (above).
+- README.md: map 13 -> 14 with the York source, plus the
+  explicit "diagnosis is log-only" sentence.
+
+**Tests:** 122/122 local (`/tmp/rm-venv`) — 117 carried over +
+5 new (York XML fragment parses to `REGION^1498`; York
+resolves from the map with zero network use; 3
+`_browser_liveness` cases: alive/open, dead/closed, raising
+probes -> unknown, never raise). `npx -y apify-cli
+validate-schema`: input valid, output valid. Updated tests:
+map count 13 -> 14; "York" no longer in the unmapped lists
+(the unknown-city typeahead and the LOS-XML full-resolver
+tests now exercise "Sheffield").
+
+**Push: [to fill after AWS push — commit hash + ls-remote check].**
+
+**NOT verified (platform trial must confirm):** whether the
+detail loads survive at all on the next trial (the 0.0.6
+TargetClosedError deaths are a browser/context-level problem
+the round-6 logging only diagnoses, it does not fix — the
+liveness probe will say whether the browser itself was dead);
+any city beyond the 14 mapped ones.

@@ -156,8 +156,36 @@ What is NOT verified yet (platform trial must confirm)
   the 30-second APIRequestContext timeout; the timeout is now an
   explicit 30000ms on that call and is named as such in the final
   resolution error instead of surfacing as a bare TimeoutError.
-
-Scope note: this Actor covers property FOR SALE only (channel BUY).
+  Round 6 (2026-11-28): the build 0.0.6 re-trial ran all three
+  mapped cities — London, Leeds, York — 10 rows each, but the
+  detail loads died 10/10 on every station with the same
+  TargetClosedError as build 0.0.5, so priceHistory is still
+  empty everywhere. The same re-trial's York run (UNBLOCKER)
+  proved the LOS typeahead path works for an unmapped city: it
+  parsed REGION^1498 ("York, North Yorkshire") out of the XML
+  answer, so York joins the built-in map (14 areas). Diagnosis
+  location, verified against the code this round (not assumed):
+  the per-item diagnosis (``diagnose_detail_page`` /
+  ``_failed_detail_diagnosis``) is written ONLY to the run log
+  via ``_format_detail_log`` — ``normalize_property`` /
+  ``enrich_from_detail`` never copy any diagnosis key into the
+  dataset row, so the dataset carries no detailOutcome /
+  failureClass field; the per-run counts
+  (detailsAttempted/Loaded/Failed, ...) live in the run's
+  returned summary, not in the rows. No dataset field is added
+  for this — the log line plus the summary already answer it.
+  The detail loop itself loads sequentially on one shared page
+  (no concurrency, no ``asyncio.gather``); ``page.close()`` /
+  ``context.close()`` run only in the ``finally`` after the
+  whole run, so no code path in this Actor closes the page early
+  — the TargetClosedError deaths are a browser/context-level
+  problem, not a premature close here. Round 6 adds only a
+  non-behavioural diagnostic: a failed detail load now also
+  logs whether the browser is still alive
+  (``_browser_liveness``: browser_alive / page_closed), so the
+  next trial's log can tell a dead browser from a dead page.
+  Any browser-rebuild / probe / concurrency fix stays with the
+  Zillow-side investigation — not guessed here.
 Rentals are a different search (different URL, weekly prices) and are
 deliberately out of scope for v0.1.0.
 """
@@ -302,6 +330,12 @@ LOCATION_IDENTIFIER_RE = re.compile(r"^[A-Z]+\^[A-Za-z0-9\-]+$")
 #     city value is confirmed from a real LOS response, not a search
 #     URL. Leeds (REGION^787) and Leeds City Centre (REGION^96885)
 #     are DIFFERENT areas — both stay in the map, never merged.
+#   - Round 6 (2026-11-28): plain "York" REGION^1498 — the York
+#     UNBLOCKER trial's LOS typeahead response (same XML shape)
+#     parsed to <id>1498</id><type>REGION</type><displayName>York,
+#     North Yorkshire</displayName>, so the city value is confirmed
+#     from a real LOS response, not a search URL. York is the
+#     14th map entry.
 #   Deliberately NOT added: "Edinburgh, City Of"
 #   (REGION^61464 — that is the council-area region, a different
 #   area from the city page's REGION^475). Keys are the normalised
@@ -320,6 +354,7 @@ KNOWN_LOCATION_IDENTIFIERS = {
     "leeds city centre": "REGION^96885",
     "liverpool": "REGION^813",
     "liverpool city centre": "REGION^94022",
+    "york": "REGION^1498",
 }
 
 GBP_RE = re.compile(r"[\d,]+")
@@ -1671,6 +1706,35 @@ def _format_detail_log(item_id, outcome: str, diagnosis: dict) -> str:
     )
 
 
+def _browser_liveness(browser, page) -> str:
+    """One-line liveness snapshot for a failed detail load.
+
+    ``browser_alive=<bool|unknown>, page_closed=<bool|unknown>``.
+    Never raises: any probe that errors reports "unknown" for that
+    probe, so a dead browser can never turn a diagnosis line into a
+    second failure. Round 6: the build 0.0.6 re-trial had 10/10
+    detail loads die with TargetClosedError and the log could not
+    say whether the browser itself was dead or only the page —
+    this answers that on the next trial, without changing load
+    behaviour (no rebuild, no retry, no concurrency change).
+    ``browser.is_connected()`` / ``page.is_closed()`` are sync
+    Playwright probes; they only read state, they never navigate.
+    """
+    try:
+        alive = browser.is_connected()
+    except Exception:  # noqa: BLE001 - a dead browser must not raise here
+        alive = None
+    try:
+        closed = page.is_closed()
+    except Exception:  # noqa: BLE001 - a dead page must not raise here
+        closed = None
+
+    def _fmt(value):
+        return "unknown" if value is None else str(value).lower()
+
+    return f"browser_alive={_fmt(alive)}, page_closed={_fmt(closed)}"
+
+
 def parse_detail_html_with_diagnosis(html_text: str) -> tuple[dict, dict]:
     """(detail fields, diagnosis) for one detail page's HTML."""
     detail = parse_detail_html(html_text)
@@ -2122,7 +2186,7 @@ async def run_browser(actor_input: dict, push, log) -> dict:
                         log(_format_detail_log(
                             item["id"], DETAIL_OUTCOME_LOAD_FAILED,
                             _failed_detail_diagnosis())
-                            + f" ({exc})")
+                            + f" ({exc}; {_browser_liveness(browser, page)})")
                     if delay_s:
                         await asyncio.sleep(delay_s)
                 # One summary line so the trial log answers, at a
