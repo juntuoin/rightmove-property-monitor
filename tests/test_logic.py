@@ -29,6 +29,7 @@ from src.main import (  # noqa: E402
     extract_search_listings,
     find_result_count,
     is_location_identifier,
+    lookup_known_location_identifier,
     normalize_price_history,
     normalize_property,
     original_price_from_history,
@@ -558,10 +559,10 @@ LONDON_TYPEAHEAD_LOS_PAYLOAD = json.dumps({"matches": [
 
 LOS_TYPEAHEAD_URL = (
     "https://los.rightmove.co.uk/typeahead"
-    "?query=London&limit=10&exclude=STREET"
+    "?query=London%20Bridge&limit=10&exclude=STREET"
 )
 LEGACY_TYPEAHEAD_URL = (
-    "https://www.rightmove.co.uk/typeahead/uknostreet/London.json"
+    "https://www.rightmove.co.uk/typeahead/uknostreet/London%20Bridge.json"
 )
 
 
@@ -586,11 +587,15 @@ class _FakeAPIRequest:
 
     ``response`` answers every URL; ``by_url`` answers per URL
     (a per-URL entry wins, falling back to ``response``).
+    ``sequence`` answers per URL from a list, in order — one entry
+    per call (a list entry wins over ``by_url`` / ``response``);
+    used to model "first call 403, warmed retry 200".
     """
 
-    def __init__(self, response=None, by_url=None, exc=None):
+    def __init__(self, response=None, by_url=None, exc=None, sequence=None):
         self.response = response
         self.by_url = by_url or {}
+        self.sequence = {url: list(v) for url, v in (sequence or {}).items()}
         self.exc = exc
         self.calls = []
 
@@ -598,6 +603,9 @@ class _FakeAPIRequest:
         self.calls.append((url, headers or {}))
         if self.exc is not None:
             raise self.exc
+        queued = self.sequence.get(url)
+        if queued:
+            return queued.pop(0)
         return self.by_url.get(url, self.response)
 
 
@@ -640,11 +648,16 @@ class TestResolveLocationIdentifier(unittest.TestCase):
     crash.
     """
 
-    def _resolve(self, page, location="London", location_identifier=None):
+    def _resolve(self, page, location="London Bridge", location_identifier=None):
         return asyncio.run(resolve_location_identifier(
             page, location, location_identifier))
 
-    def test_london_resolves_via_los_api_request(self):
+    def test_unmapped_area_resolves_via_los_api_request(self):
+        # "London Bridge" is deliberately NOT in the built-in map
+        # (only "London" is), so this exercises the typeahead path.
+        # The fixture suggestions are London ones; the pick falls
+        # back to the first suggestion (no exact/prefix/contains
+        # match for "London Bridge").
         page = _FakePage(api_request=_FakeAPIRequest(
             response=_FakeAPIResponse(200, LONDON_TYPEAHEAD_LOS_PAYLOAD)))
         self.assertEqual(self._resolve(page), "REGION^87490")
@@ -695,7 +708,8 @@ class TestResolveLocationIdentifier(unittest.TestCase):
             api_request=_FakeAPIRequest(exc=RuntimeError("boom")),
             evaluate_payload={"status": 200,
                               "text": LONDON_TYPEAHEAD_LOS_PAYLOAD})
-        self.assertEqual(self._resolve(page), "REGION^87490")
+        self.assertEqual(
+            self._resolve(page, location="London Bridge"), "REGION^87490")
         self.assertEqual(page.goto_calls, ["https://www.rightmove.co.uk/"])
         self.assertEqual(len(page.evaluate_calls), 1)
 
@@ -714,7 +728,7 @@ class TestResolveLocationIdentifier(unittest.TestCase):
             evaluate_payload={"status": 200, "text": "[]"})
         with self.assertRaises(ValueError) as ctx:
             self._resolve(page)
-        self.assertIn("no area matching 'London'", str(ctx.exception))
+        self.assertIn("no area matching 'London Bridge'", str(ctx.exception))
         self.assertIn("locationIdentifier", str(ctx.exception))
 
     def test_both_paths_fail_raises_clear_error_with_both_causes(self):
@@ -727,7 +741,7 @@ class TestResolveLocationIdentifier(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             self._resolve(page)
         msg = str(ctx.exception)
-        self.assertIn("Could not resolve area 'London'", msg)
+        self.assertIn("Could not resolve area 'London Bridge'", msg)
         self.assertIn("locationIdentifier", msg)
         self.assertIn("API request", msg)
         self.assertIn("same-origin fetch", msg)
@@ -743,6 +757,155 @@ class TestResolveLocationIdentifier(unittest.TestCase):
         self.assertEqual(self._resolve(page, location="REGION^87490"),
                          "REGION^87490")
         self.assertEqual(api_request.calls, [])
+
+
+class TestKnownLocationIdentifiers(unittest.TestCase):
+    """Round 3: built-in map + warmed LOS retry + identifier-only runs.
+
+    The 2026-11-28 re-trial (build 0.0.3, residential GB) got HTTP
+    403 from BOTH typeahead hosts and an HTML page from the
+    same-origin legacy fetch — so a city the Actor already knows
+    must resolve with no network call at all, and a run carrying
+    only locationIdentifier must be submittable (location is no
+    longer a required schema field).
+    """
+
+    def _resolve(self, page, location="London", location_identifier=None):
+        return asyncio.run(resolve_location_identifier(
+            page, location, location_identifier))
+
+    def test_map_lookup_confirmed_cities(self):
+        self.assertEqual(
+            lookup_known_location_identifier("London"), "REGION^87490")
+        self.assertEqual(
+            lookup_known_location_identifier("Bristol"), "REGION^219")
+        self.assertEqual(
+            lookup_known_location_identifier("Camden Town"), "REGION^85262")
+
+    def test_map_lookup_case_and_punctuation_insensitive(self):
+        self.assertEqual(
+            lookup_known_location_identifier("LONDON"), "REGION^87490")
+        self.assertEqual(
+            lookup_known_location_identifier("  london  "), "REGION^87490")
+        self.assertEqual(
+            lookup_known_location_identifier("Camden Town!"), "REGION^85262")
+
+    def test_map_lookup_unknown_city_is_none(self):
+        self.assertIsNone(lookup_known_location_identifier("Manchester"))
+        self.assertIsNone(lookup_known_location_identifier("Edinburgh"))
+        self.assertIsNone(lookup_known_location_identifier(""))
+        self.assertIsNone(lookup_known_location_identifier(None))
+
+    def test_london_resolves_with_no_network_at_all(self):
+        # Any network use raises: the map path must not touch the
+        # typeahead endpoints, so the re-trial's double-403 cannot
+        # happen for a mapped city.
+        page = _FakePage(
+            api_request=_FakeAPIRequest(exc=RuntimeError("must not be called")),
+            evaluate_exc=RuntimeError("must not be called"),
+        )
+        self.assertEqual(self._resolve(page), "REGION^87490")
+        self.assertEqual(page.context.request.calls, [])
+        self.assertEqual(page.goto_calls, [])
+
+    def test_bristol_and_camden_town_resolve_with_no_network(self):
+        for city, expected in (("Bristol", "REGION^219"),
+                               ("Camden Town", "REGION^85262")):
+            with self.subTest(city=city):
+                page = _FakePage(
+                    api_request=_FakeAPIRequest(
+                        exc=RuntimeError("must not be called")),
+                    evaluate_exc=RuntimeError("must not be called"),
+                )
+                self.assertEqual(self._resolve(page, location=city), expected)
+
+    def test_explicit_identifier_wins_over_map(self):
+        page = _FakePage(
+            api_request=_FakeAPIRequest(exc=RuntimeError("must not be called")),
+            evaluate_exc=RuntimeError("must not be called"),
+        )
+        self.assertEqual(
+            self._resolve(page, location="London",
+                          location_identifier="REGION^904"),
+            "REGION^904")
+
+    def test_unknown_city_still_goes_to_typeahead(self):
+        page = _FakePage(api_request=_FakeAPIRequest(
+            response=_FakeAPIResponse(200, json.dumps({"matches": [
+                {"type": "REGION", "id": 123,
+                 "displayName": "Manchester, Greater Manchester"}]}))))
+        self.assertEqual(self._resolve(page, location="Manchester"), "REGION^123")
+
+    def test_empty_location_and_no_identifier_raises(self):
+        page = _FakePage(api_request=None)
+        with self.assertRaises(ValueError) as ctx:
+            self._resolve(page, location="", location_identifier=None)
+        self.assertIn("locationIdentifier", str(ctx.exception))
+
+    def test_warmed_los_retry_succeeds_after_double_403_and_html_fetch(self):
+        # The exact 2026-11-28 re-trial failure, then the round-3
+        # path 4: LOS 403, legacy 403, same-origin fetch returns an
+        # HTML page (200, non-JSON) — warmed LOS retry returns the
+        # matches. One homepage navigation only (path 3's); the
+        # retry re-uses the warmed session, it does not navigate.
+        page = _FakePage(
+            api_request=_FakeAPIRequest(sequence={
+                LOS_TYPEAHEAD_URL: [
+                    _FakeAPIResponse(403, "<html>Forbidden</html>"),
+                    _FakeAPIResponse(200, LONDON_TYPEAHEAD_LOS_PAYLOAD),
+                ],
+                LEGACY_TYPEAHEAD_URL: [
+                    _FakeAPIResponse(403, "<html>Forbidden</html>"),
+                ],
+            }),
+            evaluate_payload={"status": 200,
+                              "text": "<!DOCTYPE html><html></html>"},
+        )
+        self.assertEqual(
+            self._resolve(page, location="London Bridge"), "REGION^87490")
+        self.assertEqual(page.goto_calls, ["https://www.rightmove.co.uk/"])
+        los_calls = [url for url, _ in page.context.request.calls
+                     if url == LOS_TYPEAHEAD_URL]
+        self.assertEqual(len(los_calls), 2)
+
+    def test_warmed_retry_also_failing_names_all_four_paths(self):
+        page = _FakePage(
+            api_request=_FakeAPIRequest(
+                response=_FakeAPIResponse(403, "<html>Forbidden</html>")),
+            evaluate_payload={"status": 200,
+                              "text": "<!DOCTYPE html><html></html>"},
+        )
+        with self.assertRaises(ValueError) as ctx:
+            self._resolve(page, location="London Bridge")
+        msg = str(ctx.exception)
+        self.assertIn("Could not resolve area 'London Bridge'", msg)
+        self.assertIn("los.rightmove.co.uk typeahead", msg)
+        self.assertIn("legacy www typeahead", msg)
+        self.assertIn("same-origin fetch", msg)
+        self.assertIn("warmed API request", msg)
+        self.assertIn("REGION^87490", msg)
+
+
+class TestInputSchemaRound3(unittest.TestCase):
+    """Round 3 schema contract: location OR locationIdentifier."""
+
+    def _load_schema(self):
+        schema_path = os.path.join(
+            os.path.dirname(__file__), "..", ".actor", "input_schema.json")
+        with open(schema_path, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_location_not_required_identifier_only_run_allowed(self):
+        schema = self._load_schema()
+        self.assertNotIn("location", schema.get("required", []))
+        self.assertIn("locationIdentifier", schema["properties"])
+        self.assertIn("location", schema["properties"])
+
+    def test_no_array_field_has_default(self):
+        schema = self._load_schema()
+        for name, prop in schema["properties"].items():
+            if prop.get("type") == "array":
+                self.assertNotIn("default", prop, name)
 
 
 class TestDetailParsing(unittest.TestCase):

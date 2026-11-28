@@ -99,6 +99,20 @@ What is NOT verified yet (platform trial must confirm)
   Live Rightmove confirmation is still the platform trial's job:
   from a datacenter IP both hosts answer 403 (Varnish Error
   54113), so the LOS endpoint cannot be verified from here or AWS.
+  Round 3 (2026-11-28): the re-trial (build 0.0.3, residential GB)
+  got 403 on BOTH typeahead hosts — LOS is not just a datacenter
+  problem — and the same-origin fetch of the legacy endpoint
+  returned an HTML page (HTTP 200, non-JSON). So the Actor now
+  (a) resolves London / Bristol / Camden Town from a built-in map
+  of identifiers confirmed by real measurements (no network call,
+  no typeahead), (b) accepts a run with only ``locationIdentifier``
+  set (``location`` is no longer a required schema field), and
+  (c) retries the LOS endpoint once through the APIRequestContext
+  after the homepage visit has warmed the session cookies — the
+  one combination the re-trial never tried. Whether the residential
+  LOS 403 is cookie-gating or exit-IP reputation is UNVERIFIED
+  from here and stays the platform trial's job; nothing about it
+  is guessed into the code beyond the warmed retry.
 
 Scope note: this Actor covers property FOR SALE only (channel BUY).
 Rentals are a different search (different URL, weekly prices) and are
@@ -187,6 +201,24 @@ RESULT_COUNT_KEYS = (
 # A raw locationIdentifier looks like REGION^87490, POSTCODE^1234567,
 # STATION^1234, OUTCODE^... — an uppercase token, a caret, an id.
 LOCATION_IDENTIFIER_RE = re.compile(r"^[A-Z]+\^[A-Za-z0-9\-]+$")
+
+# Built-in area name -> locationIdentifier map (round 3, 2026-11-28).
+# These resolve with NO network call, so they work even when the
+# typeahead endpoints 403 (both LOS and legacy did so on the GB
+# residential proxy in the 2026-11-28 re-trial). ONLY identifiers
+# confirmed from a real measurement go here — do NOT add a city by
+# guessing its REGION number:
+# * London REGION^87490 — ReefAPI live measurement 2026-08-27, and
+#   the Browser Use Rightmove skill field test 2026-10-23.
+# * Bristol REGION^219, Camden Town REGION^85262 — same skill field
+#   test 2026-10-23 (Bristol -> REGION^219, Camden Town ->
+#   REGION^85262). Keys are the normalised query (see
+#   _normalize_typeahead_query, lower-cased).
+KNOWN_LOCATION_IDENTIFIERS = {
+    "london": "REGION^87490",
+    "bristol": "REGION^219",
+    "camden town": "REGION^85262",
+}
 
 GBP_RE = re.compile(r"[\d,]+")
 
@@ -746,6 +778,20 @@ def is_location_identifier(value: str | None) -> bool:
     return bool(LOCATION_IDENTIFIER_RE.match(value.strip()))
 
 
+def lookup_known_location_identifier(location: str | None) -> str | None:
+    """Built-in map hit for a typed area name, or None.
+
+    The lookup key is the typeahead-normalised query, lower-cased
+    ("London" / "  LONDON " / "London!" all hit "london"). Only the
+    identifiers in KNOWN_LOCATION_IDENTIFIERS — each confirmed from
+    a real measurement, see the map's comment — are ever returned.
+    """
+    if not location:
+        return None
+    key = _normalize_typeahead_query(location).lower()
+    return KNOWN_LOCATION_IDENTIFIERS.get(key)
+
+
 def build_search_url(location_identifier: str, actor_input: dict, index: int = 0) -> str:
     """Search-page URL for one page of results.
 
@@ -914,10 +960,13 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
 
     ``locationIdentifier`` input wins when given (the escape hatch
     when typeahead fails). A ``location`` that already looks like an
-    identifier (``REGION^87490``) is used as-is. Otherwise the
-    Rightmove typeahead endpoint is queried in up to three ways, in
-    order — a failure on one path is recorded and resolution moves
-    on to the next, it never crashes the run:
+    identifier (``REGION^87490``) is used as-is. A ``location`` in
+    the built-in map (London / Bristol / Camden Town — each
+    confirmed from a real measurement) resolves with no network
+    call at all. Otherwise the Rightmove typeahead endpoint is
+    queried in up to four ways, in order — a failure on one path
+    is recorded and resolution moves on to the next, it never
+    crashes the run:
 
     1. Playwright's APIRequestContext (``page.context.request``)
        against the LOS endpoint
@@ -934,6 +983,19 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
        to rightmove.co.uk first, then ``fetch()`` from the page.
        (Fetching from the fresh page's about:blank URL fails CORS
        on every run — that is what killed the pre-round-1 trial.)
+    4. Warmed LOS retry (round 3): path 3 already navigated to the
+       homepage, so the browser context now holds whatever session
+       cookies Rightmove sets — retry the LOS endpoint through the
+       APIRequestContext once with those cookies in place. This is
+       the one combination the 2026-11-28 re-trial never tried
+       (LOS without cookies -> 403; legacy with cookies -> HTML
+       page), so it is a hypothesis, not a verified fix: whether
+       the LOS 403 on residential is cookie-gating or exit-IP
+       reputation cannot be told from a datacenter IP, where both
+       hosts 403 outright (Varnish Error 54113) regardless of
+       headers or cookies. If this path also 403s, the run fails
+       with all four attempts named in the error — the platform
+       trial is the only live check.
 
     Every path sends ``Accept: application/json`` — the LOS
     endpoint answers XML without it — and the response is checked
@@ -953,6 +1015,13 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
         )
     if is_location_identifier(location):
         return location
+    known = lookup_known_location_identifier(location)
+    if known is not None:
+        Actor.log.info(
+            "Area '%s' resolved to %s via built-in map (no typeahead call)",
+            location, known,
+        )
+        return known
     query = _normalize_typeahead_query(location)
     los_url = TYPEAHEAD_LOS_URL.format(query=quote(query))
     legacy_url = TYPEAHEAD_LEGACY_URL.format(query=quote(location))
@@ -1036,8 +1105,40 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
     except Exception as exc:  # noqa: BLE001 - reported in the final error
         errors.append(f"same-origin fetch: {type(exc).__name__}: {exc}")
 
+    # Path 4: warmed LOS retry (round 3 — see the docstring). Path 3
+    # already navigated to the homepage, so this re-uses the warmed
+    # session; no second navigation. Only runs when an APIRequestContext
+    # exists — without one there is nothing to retry through.
+    if api_request is not None:
+        source = (
+            "warmed API request (los.rightmove.co.uk typeahead, "
+            "after homepage visit)"
+        )
+        try:
+            response = await api_request.get(los_url, headers=api_headers)
+            if not response.ok:
+                errors.append(f"{source}: typeahead HTTP {response.status}")
+            else:
+                headers = getattr(response, "headers", None) or {}
+                content_type = headers.get("content-type") or headers.get("Content-Type")
+                suggestions = _parse_typeahead_body(
+                    await response.text(),
+                    source=source, status=response.status,
+                    content_type=content_type,
+                )
+                resolved = _try_pick(suggestions, source)
+                if resolved is not None:
+                    return resolved
+        except _TypeaheadFailure as exc:
+            errors.append(str(exc))
+        except Exception as exc:  # noqa: BLE001 - reported in the final error
+            errors.append(f"{source}: {type(exc).__name__}: {exc}")
+
     hint = (
-        "Pass locationIdentifier directly instead, e.g. 'REGION^87490' for London "
+        "Built-in identifiers cover London (REGION^87490), Bristol "
+        "(REGION^219) and Camden Town (REGION^85262) — those never need "
+        "typeahead. Otherwise pass locationIdentifier directly, e.g. "
+        "'REGION^87490' for London "
         "(find it in a Rightmove search URL in your browser)."
     )
     if no_match_sources and not errors:

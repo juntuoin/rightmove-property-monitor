@@ -47,8 +47,16 @@ v0.1.0 不做。
 
 ## 输入
 
-必填只有 `location`（区域名，如 `London`，或直接贴
-`locationIdentifier` 如 `REGION^87490`）。其余全是选填：
+必填二选一：`location` 或 `locationIdentifier`（给一个即可；两个都给
+时 `locationIdentifier` 赢）。其余全是选填：
+
+- 内置映射（Round 3，2026-11-28）：London → `REGION^87490`、Bristol →
+  `REGION^219`、Camden Town → `REGION^85262`，三个值均来自实测（见
+  `src/main.py::KNOWN_LOCATION_IDENTIFIERS` 注释），填城市名即直接用，
+  不走 typeahead —— 即使两个 typeahead 端点都 403 也能跑。其他城市仍
+  走 typeahead；typeahead 全失败时代码还会在首页访问暖好会话后重试一次
+  LOS 端点（暖会话重试，平台试跑待验证），再失败才报错并提示直接传
+  identifier。
 
 | 输入 | 说明 |
 |---|---|

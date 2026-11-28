@@ -187,6 +187,91 @@ passthrough never touches the network.**
    the real `sortType` values, and whether the 25th listing is a
    duplicate id.
 
+## Round 3 — typeahead double-403 on residential (2026-11-28)
+
+Platform re-trial after round 2 (rebuild 0.0.3; London, bedroomsMin 2,
+£300k–£600k, sortBy "6", maxItems 10, fetchDetails on, GB residential)
+still failed, exit 91, 0 rows. New error (verbatim, abridged):
+`ValueError: Could not resolve area 'London' via Rightmove typeahead
+(API request (los.rightmove.co.uk typeahead): typeahead HTTP 403;
+API request (legacy www typeahead): typeahead HTTP 403; same-origin
+fetch (legacy www typeahead): HTTP 200 returned a non-JSON body
+(content-type: unknown): '<!DOCTYPE html> ...')`, with the hint to
+pass `locationIdentifier` directly (e.g. `REGION^87490` for London).
+
+**Root cause, as far as it can be established from here:**
+
+1. LOS 403 is NOT just a datacenter problem. Round 2 assumed the LOS
+   endpoint would answer on the residential proxy (it 403s only from
+   datacenter IPs, Varnish Error 54113). The re-trial shows it 403s
+   on the GB residential exit too. From this VM / AWS the endpoint
+   403s regardless of headers or cookies, so the local 403 is NOT
+   evidence about the residential 403 — the two cannot be told
+   apart from here. Candidate causes for the residential 403, in
+   order of plausibility (none verified): (a) the residential exit
+   IP itself is flagged at the edge (Rightmove blocks proxy ranges
+   beyond datacenter ASN lists); (b) the LOS endpoint is
+   session-gated and needs a cookie set by a prior homepage visit
+   (the round-2 request carried no site cookies — it ran before any
+   navigation); (c) a missing request header / fingerprint the
+   site's own XHR sends. (a) and (b) cannot be distinguished without
+   a platform run; no header was added on a guess.
+2. The legacy endpoint is effectively dead for this use: even the
+   same-origin fetch (after `goto` the homepage, with the session)
+   got an HTML page with HTTP 200, not JSON. It stays in the chain
+   only as a cheap second attempt.
+3. A real product gap the error exposed: `locationIdentifier` already
+   existed as an input override, but `location` was still a
+   *required* schema field — a buyer holding only the identifier
+   could not submit a run without also typing a (doomed) area name.
+
+**Fix (round 3):**
+
+- `KNOWN_LOCATION_IDENTIFIERS` (`src/main.py`): London ->
+  `REGION^87490`, Bristol -> `REGION^219`, Camden Town ->
+  `REGION^85262`. Each value is confirmed from a real measurement
+  (London: ReefAPI live measurement 2026-08-27 + Browser Use
+  Rightmove skill field test 2026-10-23; Bristol / Camden Town:
+  same skill field test) — no other city was added, because no
+  other identifier is confirmed anywhere in the code or docs.
+  A mapped city resolves with zero network calls, so the re-trial's
+  double-403 cannot happen for it. Lookup is case- and
+  punctuation-insensitive (`lookup_known_location_identifier`).
+- Warmed LOS retry (path 4 in `resolve_location_identifier`): after
+  the same-origin fetch has navigated to the homepage, the LOS
+  endpoint is retried once through the APIRequestContext with the
+  warmed session cookies — the one combination the re-trial never
+  tried (LOS without cookies -> 403; legacy with cookies -> HTML).
+  It is a hypothesis, not a verified fix; if it also 403s the
+  ValueError names all four attempts.
+- Schema: `required` is now `[]` — `location` OR
+  `locationIdentifier`, one of the two (the resolver still raises a
+  clear ValueError when both are empty). Both field descriptions
+  updated. No array `default` anywhere (re-checked by test).
+
+**Tests:** 91/91 local (`/tmp/rm-venv`) and 91/91 AWS
+(`/tmp/rea-probe-venv`, md5-verified copies) — 79 carried over + 12 new
+(10 in `TestKnownLocationIdentifiers`, 2 in `TestInputSchemaRound3`).
+`npx -y apify-cli validate-schema` on AWS: input valid, output valid.
+New coverage: map lookup for the 3 confirmed cities (+ case /
+punctuation variants), unknown cities return None, London / Bristol /
+Camden Town resolve with a fake page whose every network call raises
+(zero network use asserted), explicit identifier wins over the map,
+unknown city still goes to typeahead, empty location + no identifier
+raises, warmed LOS retry succeeds after the exact re-trial failure
+sequence (LOS 403, legacy 403, same-origin HTML), warmed retry also
+failing names all four paths, schema `required` no longer contains
+`location`, no array field has a `default`. The pre-round-3 resolver
+tests now resolve "London Bridge" (deliberately unmapped) instead of
+"London", so they still exercise the typeahead paths.
+
+**NOT verified (platform trial must confirm):** whether the residential
+LOS 403 is exit-IP reputation or session-gating (the warmed retry is
+the test for the latter — if the next trial still 403s on LOS with
+an unmapped city, it is the exit IP, and the only remaining routes
+are the built-in map / direct identifier, or the UNBLOCKER group);
+the warmed retry itself; any city beyond the three mapped ones.
+
 ## Round 2 — typeahead empty-body crash (2026-11-28)
 
 Platform re-trial after round 1 still failed, exit 91, 0 rows. New
