@@ -186,3 +186,54 @@ passthrough never touches the network.**
    unverified items above — especially the real `resultCount` key,
    the real `sortType` values, and whether the 25th listing is a
    duplicate id.
+
+## Round 2 — typeahead empty-body crash (2026-11-28)
+
+Platform re-trial after round 1 still failed, exit 91, 0 rows. New
+error chain: `resolve_location_identifier` (main.py:877) →
+`_pick_typeahead_from_payload` (825) → `json.loads(payload)` →
+`JSONDecodeError: Expecting value: line 1 column 1 (char 0)`.
+
+**Root cause, two layers:**
+
+1. Wrong endpoint. The live typeahead is
+   `https://los.rightmove.co.uk/typeahead?query=<name>&limit=10&exclude=STREET`
+   (Browser Use Rightmove skill, field-tested 2026-10-23 against the
+   live site: Bristol -> REGION^219, Camden Town -> REGION^85262),
+   answering `{"matches": [{"type", "id", "displayName"}]}` and
+   requiring `Accept: application/json` (without it you get XML).
+   The old `www.../typeahead/uknostreet/<query>.json` path is not the
+   live endpoint: on the residential proxy it answered HTTP 2xx with
+   an empty (non-JSON) body — the traceback's line 877 is inside the
+   `if response.ok:` branch, so the status was 2xx and the body was
+   empty (or XML/HTML, which fails at char 0 the same way). From a
+   datacenter IP both hosts answer Varnish 403 Error 54113, so the
+   LOS endpoint cannot be verified from here or AWS; the platform
+   trial (residential GB proxy) is the only live check.
+2. Unguarded parse. `json.loads` ran directly on the body, and
+   `JSONDecodeError` is a `ValueError` subclass, so the old
+   `except ValueError: raise` re-raised it raw — skipping the
+   fallback path and crashing the run instead of producing a clear
+   error. The old parser also had no `matches` branch, so even a
+   good LOS response would have parsed to zero suggestions.
+
+**Fix:** primary path is now the LOS endpoint via
+`page.context.request` (with `Accept: application/json`,
+`Referer`, browser UA); the legacy www endpoint stays as a second
+API-path fallback, and the same-origin in-page fetch (now returning
+status + text) is the last resort. Every path validates status /
+Content-Type / body before parsing (`_parse_typeahead_body` raises
+a named `_TypeaheadFailure` — deliberately not a ValueError — for
+empty / `<`-leading / invalid-JSON bodies); a bad payload on one
+path is recorded and resolution moves on. `parse_typeahead_payload`
+now accepts the LOS `matches` shape (`type` + `id` ->
+`f"{type}^{id}"`). Query punctuation is stripped (it breaks the LOS
+endpoint with HTTP 400).
+
+**Tests:** 79/79 local (`/tmp/rm-venv`), including 10 new tests —
+LOS `matches` parsing, query normalisation, empty/XML/invalid-JSON
+bodies raising `_TypeaheadFailure` (not `JSONDecodeError`), LOS
+200-with-empty-body and 200-with-XML falling through to the legacy
+API and succeeding (regression tests for this crash), LOS 403 ->
+legacy API, and no-match on all paths -> clear `ValueError`.
+AWS re-run pending; GitHub push pending.

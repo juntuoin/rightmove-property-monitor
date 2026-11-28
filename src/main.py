@@ -79,19 +79,26 @@ What is NOT verified yet (platform trial must confirm)
   ``parse_detail_next_data`` tries several candidate key paths and
   returns empty/None when absent — detail fields are best-effort and
   the README says so. The trial must confirm the real keys.
-* The location typeahead endpoint
-  (``/typeahead/uknostreet/<query>.json``): the endpoint itself is the
-  documented one and answers on a real browser (verified 2026-11-28
-  against a local fixture server through a real Chromium page, both
-  via ``page.context.request`` and via a same-origin in-page fetch).
-  What the 2026-11-28 Console trial hit was NOT the endpoint: the old
-  code ran ``fetch()`` from the fresh page's about:blank URL, whose
-  opaque origin fails CORS on every cross-origin fetch, so the run
-  died with a NetworkError before any page loaded. The fix queries
-  the endpoint via ``page.context.request`` first (no CORS, through
-  the run's proxy) and falls back to a same-origin fetch after
-  navigating to rightmove.co.uk. Live Rightmove confirmation is still
-  the platform trial's job.
+* The location typeahead endpoint is
+  ``https://los.rightmove.co.uk/typeahead?query=<name>&limit=10&exclude=STREET``
+  (field-tested by the Browser Use Rightmove skill, 2026-10-23, real
+  output: Bristol -> REGION^219, Camden Town -> REGION^85262).
+  It answers ``{"matches": [{"type", "id", "displayName"}]}`` and
+  needs ``Accept: application/json`` — without it you get XML.
+  The old ``www.../typeahead/uknostreet/<query>.json`` path is NOT
+  the live endpoint: on the 2026-11-28 Console trial it answered
+  HTTP 2xx with an empty (non-JSON) body, and the old code called
+  ``json.loads`` on it unguarded. ``JSONDecodeError`` is a
+  ``ValueError`` subclass, so the old ``except ValueError: raise``
+  re-raised it raw and the run died with a bare JSONDecodeError
+  (exit 91, 0 rows) instead of falling through to the next path.
+  Round 2 (2026-11-28) switches the primary path to the LOS
+  endpoint, keeps the legacy path only as a fallback, and validates
+  status / Content-Type / body before parsing — a bad payload is
+  now a named, diagnosable failure on that path, never a crash.
+  Live Rightmove confirmation is still the platform trial's job:
+  from a datacenter IP both hosts answer 403 (Varnish Error
+  54113), so the LOS endpoint cannot be verified from here or AWS.
 
 Scope note: this Actor covers property FOR SALE only (channel BUY).
 Rentals are a different search (different URL, weekly prices) and are
@@ -118,7 +125,21 @@ LOGGER = logging.getLogger("rightmove-property-monitor")
 
 BASE = "https://www.rightmove.co.uk"
 SEARCH_PATH = "/property-for-sale/find.html"
-TYPEAHEAD_URL = BASE + "/typeahead/uknostreet/{query}.json"
+# Location typeahead endpoints. The LOS host is the real one: the
+# site's own typeahead lives at ``los.rightmove.co.uk/typeahead``
+# (``?query=<name>&limit=10&exclude=STREET``), answering JSON shaped
+# ``{"matches": [{"type": "REGION", "id": 87490, "displayName": ...}]}``
+# — ``locationIdentifier`` is ``f"{type}^{id}"``. It needs
+# ``Accept: application/json``; without it the endpoint answers XML.
+# The old ``www.../typeahead/uknostreet/<query>.json`` path is kept
+# only as a fallback: on the 2026-11-28 platform trial it answered
+# HTTP 2xx with a non-JSON (empty) body, which crashed the run — see
+# ``_parse_typeahead_body``.
+TYPEAHEAD_LOS_URL = (
+    "https://los.rightmove.co.uk/typeahead"
+    "?query={query}&limit=10&exclude=STREET"
+)
+TYPEAHEAD_LEGACY_URL = BASE + "/typeahead/uknostreet/{query}.json"
 PAGE_SIZE = 24  # Rightmove search pages carry 24 listings
 
 POLL_SECONDS_DEFAULT = 90
@@ -759,15 +780,23 @@ def build_search_url(location_identifier: str, actor_input: dict, index: int = 0
 def parse_typeahead_payload(data) -> list[dict]:
     """Typeahead JSON -> [{"locationIdentifier", "displayName"}].
 
-    The endpoint returns a bare list of suggestions; a dict wrapping
-    the list under ``suggestions`` / ``results`` / ``data`` is also
-    accepted. Entries without a locationIdentifier are dropped.
+    Shapes accepted, in order:
+
+    * the LOS endpoint's ``{"matches": [{"type", "id", ...}]}`` —
+      the identifier is composed as ``f"{type}^{id}"``;
+    * a bare list of suggestions, or a dict wrapping the list under
+      ``suggestions`` / ``results`` / ``data`` — entries carrying a
+      ``locationIdentifier`` directly (the legacy www endpoint's
+      shape, and the shape the round-1 tests used).
+
+    Entries without an identifier (no ``locationIdentifier`` and no
+    usable ``type`` + ``id`` pair) are dropped.
     """
     items: list = []
     if isinstance(data, list):
         items = data
     elif isinstance(data, dict):
-        for key in ("suggestions", "results", "data"):
+        for key in ("matches", "suggestions", "results", "data"):
             if isinstance(data.get(key), list):
                 items = data[key]
                 break
@@ -776,6 +805,11 @@ def parse_typeahead_payload(data) -> list[dict]:
         if not isinstance(entry, dict):
             continue
         identifier = entry.get("locationIdentifier")
+        if not identifier:
+            entry_type = entry.get("type")
+            entry_id = entry.get("id")
+            if entry_type and entry_id is not None:
+                identifier = f"{entry_type}^{entry_id}"
         if not identifier:
             continue
         out.append({
@@ -786,6 +820,60 @@ def parse_typeahead_payload(data) -> list[dict]:
             ),
         })
     return out
+
+
+def _normalize_typeahead_query(location: str) -> str:
+    """Query string for the LOS typeahead endpoint.
+
+    Punctuation breaks the endpoint (HTTP 400), so punctuation is
+    replaced with spaces and whitespace is collapsed — the same
+    normalisation the Browser Use Rightmove skill applies.
+    """
+    return " ".join(re.sub(r"[^\w\s]", " ", location or "").split())
+
+
+class _TypeaheadFailure(Exception):
+    """One typeahead path failed (transport or unparseable payload).
+
+    Deliberately NOT a ValueError: the old code let
+    ``json.JSONDecodeError`` (a ValueError subclass) escape through
+    ``except ValueError: raise``, which skipped the fallback paths
+    and crashed the run. A _TypeaheadFailure is recorded against its
+    path and resolution moves on to the next path.
+    """
+
+
+def _parse_typeahead_body(body, *, source: str, status, content_type) -> list[dict]:
+    """Validate a typeahead response body, then parse it.
+
+    Raises _TypeaheadFailure (never a raw JSONDecodeError) naming
+    the path, HTTP status, Content-Type and the start of the body,
+    so a 2xx-with-empty-body / XML / HTML answer is diagnosable
+    instead of ``JSONDecodeError: Expecting value: line 1 column 1``.
+    Returns the suggestion list (possibly empty — a valid but empty
+    result is the caller's "no match" case, not a failure).
+    """
+    snippet = ""
+    if isinstance(body, str):
+        snippet = body.strip()[:120].replace("\n", " ")
+    if not isinstance(body, str) or not body.strip():
+        raise _TypeaheadFailure(
+            f"{source}: HTTP {status} returned an empty body "
+            f"(content-type: {content_type or 'unknown'}) — no JSON to parse"
+        )
+    if body.lstrip().startswith("<"):
+        raise _TypeaheadFailure(
+            f"{source}: HTTP {status} returned a non-JSON body "
+            f"(content-type: {content_type or 'unknown'}): {snippet!r}"
+        )
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise _TypeaheadFailure(
+            f"{source}: HTTP {status} returned invalid JSON ({exc}); "
+            f"body starts: {snippet!r}"
+        ) from exc
+    return parse_typeahead_payload(data)
 
 
 def pick_typeahead_suggestion(suggestions: list[dict], query: str) -> dict | None:
@@ -814,16 +902,11 @@ def pick_typeahead_suggestion(suggestions: list[dict], query: str) -> dict | Non
     return suggestions[0]
 
 
-def _pick_typeahead_from_payload(payload: str, location: str) -> dict | None:
-    """Parse a typeahead JSON body and pick the best suggestion.
-
-    Returns None when the payload parses but holds no suggestion
-    matching ``location`` (the caller turns that into a clear
-    no-match error instead of retrying the same endpoint).
+def _pick_typeahead_suggestion(suggestions: list[dict], location: str) -> dict | None:
+    """Best suggestion for a typed area name, or None when the list
+    is empty. (Thin wrapper so the resolver reads as pick-after-parse.)
     """
-    return pick_typeahead_suggestion(
-        parse_typeahead_payload(json.loads(payload)), location
-    )
+    return pick_typeahead_suggestion(suggestions, location)
 
 
 async def resolve_location_identifier(page, location: str, location_identifier: str | None) -> str:
@@ -832,19 +915,30 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
     ``locationIdentifier`` input wins when given (the escape hatch
     when typeahead fails). A ``location`` that already looks like an
     identifier (``REGION^87490``) is used as-is. Otherwise the
-    Rightmove typeahead endpoint is queried in two ways, in order:
+    Rightmove typeahead endpoint is queried in up to three ways, in
+    order — a failure on one path is recorded and resolution moves
+    on to the next, it never crashes the run:
 
-    1. Playwright's APIRequestContext (``page.context.request``) — a
-       plain HTTP request, not an in-page fetch, so it is not subject
-       to CORS and it runs through the run's proxy. This is the
-       primary path.
-    2. Same-origin in-page fetch: navigate to rightmove.co.uk first,
-       then ``fetch()`` from the page. The pre-fix code fetched from
-       the fresh page's about:blank URL, whose opaque origin makes
-       every cross-origin fetch fail CORS (Firefox: "NetworkError
-       when attempting to fetch resource") — that is what killed the
-       2026-11-28 trial run before any search page loaded, and it
-       would fail on every run no matter how good the proxy is.
+    1. Playwright's APIRequestContext (``page.context.request``)
+       against the LOS endpoint
+       (``los.rightmove.co.uk/typeahead?query=...&limit=10&exclude=STREET``)
+       — a plain HTTP request, not an in-page fetch, so it is not
+       subject to CORS and it runs through the run's proxy. This is
+       the primary path.
+    2. Same APIRequestContext against the legacy www endpoint
+       (``/typeahead/uknostreet/<query>.json``) — kept as a
+       fallback only; on the 2026-11-28 trial it answered 2xx with
+       an empty body, so its payload is validated before parsing
+       like every other path's.
+    3. Same-origin in-page fetch of the legacy endpoint: navigate
+       to rightmove.co.uk first, then ``fetch()`` from the page.
+       (Fetching from the fresh page's about:blank URL fails CORS
+       on every run — that is what killed the pre-round-1 trial.)
+
+    Every path sends ``Accept: application/json`` — the LOS
+    endpoint answers XML without it — and the response is checked
+    (HTTP status, Content-Type, empty / ``<``-leading body) before
+    ``json.loads`` is ever called.
 
     Raises ValueError with a usable hint when nothing resolves — the
     run must fail loudly here, not silently search the wrong area.
@@ -859,78 +953,103 @@ async def resolve_location_identifier(page, location: str, location_identifier: 
         )
     if is_location_identifier(location):
         return location
-    url = TYPEAHEAD_URL.format(query=quote(location))
+    query = _normalize_typeahead_query(location)
+    los_url = TYPEAHEAD_LOS_URL.format(query=quote(query))
+    legacy_url = TYPEAHEAD_LEGACY_URL.format(query=quote(location))
     errors: list[str] = []
+    no_match_sources: list[str] = []
 
-    # Path 1: APIRequestContext — no CORS, through the run's proxy.
+    def _try_pick(suggestions: list[dict], source: str) -> str | None:
+        picked = _pick_typeahead_suggestion(suggestions, location)
+        if picked is None:
+            no_match_sources.append(source)
+            return None
+        Actor.log.info(
+            "Area '%s' resolved to %s (%s) via %s",
+            location, picked["locationIdentifier"],
+            picked.get("displayName"), source,
+        )
+        return picked["locationIdentifier"]
+
+    api_headers = {
+        "Accept": "application/json",
+        "Accept-Language": "en-GB,en;q=0.9",
+        "Referer": BASE + "/",
+        "User-Agent": BROWSER_UA,
+    }
     api_request = getattr(getattr(page, "context", None), "request", None)
     if api_request is not None:
-        try:
-            response = await api_request.get(
-                url,
-                headers={
-                    "Accept": "application/json",
-                    "Referer": BASE + "/",
-                },
-            )
-            if response.ok:
-                picked = _pick_typeahead_from_payload(
-                    await response.text(), location
+        for url, source in (
+            (los_url, "API request (los.rightmove.co.uk typeahead)"),
+            (legacy_url, "API request (legacy www typeahead)"),
+        ):
+            try:
+                response = await api_request.get(url, headers=api_headers)
+                if not response.ok:
+                    errors.append(f"{source}: typeahead HTTP {response.status}")
+                    continue
+                headers = getattr(response, "headers", None) or {}
+                content_type = headers.get("content-type") or headers.get("Content-Type")
+                suggestions = _parse_typeahead_body(
+                    await response.text(),
+                    source=source, status=response.status,
+                    content_type=content_type,
                 )
-                if picked is not None:
-                    Actor.log.info(
-                        "Area '%s' resolved to %s (%s)",
-                        location, picked["locationIdentifier"],
-                        picked.get("displayName"),
-                    )
-                    return picked["locationIdentifier"]
-                raise ValueError(
-                    f"Rightmove typeahead returned no area matching '{location}'. "
-                    "Pass locationIdentifier directly instead, e.g. 'REGION^87490'."
-                )
-            errors.append(f"API request: typeahead HTTP {response.status}")
-        except ValueError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - fall through to path 2
-            errors.append(
-                f"API request: {type(exc).__name__}: {exc}"
-            )
+                resolved = _try_pick(suggestions, source)
+                if resolved is not None:
+                    return resolved
+            except _TypeaheadFailure as exc:
+                errors.append(str(exc))
+            except Exception as exc:  # noqa: BLE001 - fall through to next path
+                errors.append(f"{source}: {type(exc).__name__}: {exc}")
 
-    # Path 2: same-origin fetch after navigating to the site. Only
-    # reached when path 1 is unavailable or failed; a 403/empty page
-    # here still leaves a same-origin fetch usable, and the page is
-    # re-navigated to the search URL right after resolution anyway.
+    # Path 3: same-origin fetch after navigating to the site. Only
+    # reached when the API paths are unavailable or failed; the page
+    # is re-navigated to the search URL right after resolution anyway.
+    # The in-page script returns status + text so a bad payload can
+    # be diagnosed here exactly like on the API paths.
     try:
         await page.goto(BASE + "/", wait_until="domcontentloaded", timeout=60000)
-        payload = await page.evaluate(
+        result = await page.evaluate(
             """async (url) => {
                 const r = await fetch(url, {headers: {'Accept': 'application/json'}});
-                return await r.text();
+                return {status: r.status, text: await r.text()};
             }""",
-            url,
+            legacy_url,
         )
-        picked = _pick_typeahead_from_payload(payload, location)
-        if picked is not None:
-            Actor.log.info(
-                "Area '%s' resolved to %s (%s)",
-                location, picked["locationIdentifier"],
-                picked.get("displayName"),
+        if isinstance(result, dict):
+            status, payload = result.get("status"), result.get("text")
+        else:  # tolerate a bare-text return (older fakes / callers)
+            status, payload = None, result
+        source = "same-origin fetch (legacy www typeahead)"
+        if status is not None and not 200 <= status < 300:
+            errors.append(f"{source}: typeahead HTTP {status}")
+        else:
+            suggestions = _parse_typeahead_body(
+                payload, source=source, status=status, content_type=None,
             )
-            return picked["locationIdentifier"]
-        raise ValueError(
-            f"Rightmove typeahead returned no area matching '{location}'. "
-            "Pass locationIdentifier directly instead, e.g. 'REGION^87490'."
-        )
-    except ValueError:
-        raise
+            resolved = _try_pick(suggestions, source)
+            if resolved is not None:
+                return resolved
+    except _TypeaheadFailure as exc:
+        errors.append(str(exc))
     except Exception as exc:  # noqa: BLE001 - reported in the final error
         errors.append(f"same-origin fetch: {type(exc).__name__}: {exc}")
 
-    raise ValueError(
-        f"Could not resolve area '{location}' via Rightmove typeahead "
-        f"({'; '.join(errors) if errors else 'no fetch path available'}). "
+    hint = (
         "Pass locationIdentifier directly instead, e.g. 'REGION^87490' for London "
         "(find it in a Rightmove search URL in your browser)."
+    )
+    if no_match_sources and not errors:
+        raise ValueError(
+            f"Rightmove typeahead returned no area matching '{location}' "
+            f"(checked: {', '.join(no_match_sources)}). {hint}"
+        )
+    raise ValueError(
+        f"Could not resolve area '{location}' via Rightmove typeahead "
+        f"({'; '.join(errors) if errors else 'no fetch path available'}"
+        f"{'; typeahead returned no area matching ' + repr(location) + ' on: ' + ', '.join(no_match_sources) if no_match_sources else ''}). "
+        f"{hint}"
     )
 
 

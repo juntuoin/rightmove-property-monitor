@@ -113,7 +113,9 @@ priceHistory, soldPrice, description, scrapedAt
 4. **详情页 `__NEXT_DATA__` 形状**：价格历史、soldPrice、tenure、面积的
    键路径全是候选路径（代码里列清了），从未在真实详情页上验证过。
    试跑时先看 `fetchDetails` 开的 10 条里这几个字段的空值率。
-5. **typeahead 端点**（`/typeahead/uknostreet/<query>.json`）：未验证。
+5. **typeahead 端点**（`los.rightmove.co.uk/typeahead?query=…&limit=10&exclude=STREET`，
+   2026-11-28 第二轮修复后主路径；旧 `www…/typeahead/uknostreet/<query>.json` 仅作回落）：
+   LOS 端点本身未经 live 核实（机房 IP 两站都 403，只能等平台住宅代理试跑验证）。
    若解析失败，报错会提示直接传 `locationIdentifier`。
 6. **25 条里多那 1 条的性质**：去重逻辑已就绪，但“推广位”只是推测；
    试跑时看去重前后条数差，确认多出的是重复 id 还是真的第 25 条不同房源。

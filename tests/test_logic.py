@@ -16,6 +16,9 @@ from src.main import (  # noqa: E402
     _challenge_present,
     _is_real_page,
     _is_unblocker_proxy,
+    _normalize_typeahead_query,
+    _parse_typeahead_body,
+    _TypeaheadFailure,
     apply_proxy_defaults,
     build_search_url,
     build_slack_messages,
@@ -458,6 +461,68 @@ class TestLocationResolution(unittest.TestCase):
             {"locationIdentifier": "REGION^87490", "displayName": "London"}]})
         self.assertEqual(len(parsed), 1)
 
+    def test_parse_typeahead_los_matches(self):
+        # The live LOS endpoint shape: {"matches": [{"type", "id"}]}.
+        # The identifier is composed as f"{type}^{id}".
+        parsed = parse_typeahead_payload({"matches": [
+            {"type": "REGION", "id": 87490,
+             "displayName": "London, Greater London"},
+            {"type": "REGION", "id": 92824,
+             "displayName": "Central London, Greater London"},
+            {"type": "REGION", "displayName": "No id here"},
+            {"id": 1, "displayName": "No type here"},
+            {"displayName": "Neither here"},
+        ]})
+        self.assertEqual(
+            [p["locationIdentifier"] for p in parsed],
+            ["REGION^87490", "REGION^92824"])
+        self.assertEqual(parsed[0]["displayName"], "London, Greater London")
+
+    def test_normalize_typeahead_query_strips_punctuation(self):
+        # Punctuation breaks the LOS endpoint (HTTP 400).
+        self.assertEqual(
+            _normalize_typeahead_query("Camden Town!"), "Camden Town")
+        self.assertEqual(
+            _normalize_typeahead_query("  St.  Albans "), "St Albans")
+        self.assertEqual(_normalize_typeahead_query("London"), "London")
+
+    def test_parse_body_empty_raises_named_failure_not_json_error(self):
+        # Regression: the 2026-11-28 trial died on a bare
+        # JSONDecodeError from an empty 2xx body. The failure must be
+        # a _TypeaheadFailure (not a ValueError) naming the empty body.
+        for body in ("", "   ", None):
+            with self.assertRaises(_TypeaheadFailure) as ctx:
+                _parse_typeahead_body(
+                    body, source="probe", status=200,
+                    content_type="application/json")
+            self.assertIn("empty body", str(ctx.exception))
+        self.assertFalse(issubclass(_TypeaheadFailure, ValueError))
+
+    def test_parse_body_xml_and_invalid_json_raise_named_failure(self):
+        with self.assertRaises(_TypeaheadFailure) as ctx:
+            _parse_typeahead_body(
+                "<html><title>403 Forbidden</title></html>",
+                source="probe", status=200, content_type="text/html")
+        self.assertIn("non-JSON", str(ctx.exception))
+        with self.assertRaises(_TypeaheadFailure) as ctx:
+            _parse_typeahead_body(
+                "{not json", source="probe", status=200,
+                content_type="application/json")
+        self.assertIn("invalid JSON", str(ctx.exception))
+        self.assertIn("{not json", str(ctx.exception))
+
+    def test_parse_body_valid_json_returns_suggestions(self):
+        parsed = _parse_typeahead_body(
+            json.dumps({"matches": [{"type": "REGION", "id": 87490,
+                                     "displayName": "London"}]}),
+            source="probe", status=200, content_type="application/json")
+        self.assertEqual(parsed[0]["locationIdentifier"], "REGION^87490")
+        self.assertEqual(
+            _parse_typeahead_body(
+                "[]", source="probe", status=200,
+                content_type="application/json"),
+            [])
+
     def test_pick_exact_match_first(self):
         suggestions = [
             {"locationIdentifier": "REGION^1", "displayName": "London Bridge"},
@@ -483,13 +548,30 @@ LONDON_TYPEAHEAD_PAYLOAD = json.dumps([
      "displayName": "Central London, Greater London"},
 ])
 
+# Same suggestions in the live LOS endpoint shape.
+LONDON_TYPEAHEAD_LOS_PAYLOAD = json.dumps({"matches": [
+    {"type": "REGION", "id": 87490,
+     "displayName": "London, Greater London"},
+    {"type": "REGION", "id": 92824,
+     "displayName": "Central London, Greater London"},
+]})
+
+LOS_TYPEAHEAD_URL = (
+    "https://los.rightmove.co.uk/typeahead"
+    "?query=London&limit=10&exclude=STREET"
+)
+LEGACY_TYPEAHEAD_URL = (
+    "https://www.rightmove.co.uk/typeahead/uknostreet/London.json"
+)
+
 
 class _FakeAPIResponse:
     """Stand-in for Playwright's APIResponse (``ok`` + async ``text``)."""
 
-    def __init__(self, status, text):
+    def __init__(self, status, text, headers=None):
         self.status = status
         self._text = text
+        self.headers = headers or {}
 
     @property
     def ok(self):
@@ -500,10 +582,15 @@ class _FakeAPIResponse:
 
 
 class _FakeAPIRequest:
-    """Stand-in for ``page.context.request`` (async ``get``)."""
+    """Stand-in for ``page.context.request`` (async ``get``).
 
-    def __init__(self, response=None, exc=None):
+    ``response`` answers every URL; ``by_url`` answers per URL
+    (a per-URL entry wins, falling back to ``response``).
+    """
+
+    def __init__(self, response=None, by_url=None, exc=None):
         self.response = response
+        self.by_url = by_url or {}
         self.exc = exc
         self.calls = []
 
@@ -511,7 +598,7 @@ class _FakeAPIRequest:
         self.calls.append((url, headers or {}))
         if self.exc is not None:
             raise self.exc
-        return self.response
+        return self.by_url.get(url, self.response)
 
 
 class _FakePage:
@@ -541,31 +628,73 @@ class _FakePage:
 class TestResolveLocationIdentifier(unittest.TestCase):
     """resolve_location_identifier against fake pages.
 
-    Covers the 2026-11-28 trial failure: the old code ran fetch()
-    from a fresh about:blank page, which fails CORS on every run
-    (Firefox: "NetworkError when attempting to fetch resource").
-    The fix queries via page.context.request first and falls back to
-    a same-origin fetch after navigating to the site.
+    Covers the 2026-11-28 trial failures: round 1, the old code ran
+    fetch() from a fresh about:blank page, which fails CORS on every
+    run (Firefox: "NetworkError when attempting to fetch resource");
+    round 2, the legacy www typeahead endpoint answered HTTP 2xx
+    with an empty (non-JSON) body and the unguarded json.loads
+    raised a bare JSONDecodeError. The fix queries the LOS endpoint
+    via page.context.request first, falls back to the legacy endpoint
+    over the same API path, then to a same-origin fetch — and a bad
+    payload on any path is a recorded, diagnosable failure, never a
+    crash.
     """
 
     def _resolve(self, page, location="London", location_identifier=None):
         return asyncio.run(resolve_location_identifier(
             page, location, location_identifier))
 
-    def test_london_resolves_via_api_request(self):
+    def test_london_resolves_via_los_api_request(self):
         page = _FakePage(api_request=_FakeAPIRequest(
-            response=_FakeAPIResponse(200, LONDON_TYPEAHEAD_PAYLOAD)))
+            response=_FakeAPIResponse(200, LONDON_TYPEAHEAD_LOS_PAYLOAD)))
         self.assertEqual(self._resolve(page), "REGION^87490")
         url, headers = page.context.request.calls[0]
-        self.assertEqual(
-            url, "https://www.rightmove.co.uk/typeahead/uknostreet/London.json")
+        self.assertEqual(url, LOS_TYPEAHEAD_URL)
         self.assertEqual(headers.get("Accept"), "application/json")
         self.assertEqual(page.goto_calls, [])  # no navigation needed
+
+    def test_empty_body_on_los_falls_through_to_legacy_api(self):
+        # Regression test for the 2026-11-28 trial crash (exit 91):
+        # a 200 with an empty body must NOT raise JSONDecodeError —
+        # resolution falls through to the legacy endpoint and succeeds.
+        page = _FakePage(api_request=_FakeAPIRequest(by_url={
+            LOS_TYPEAHEAD_URL: _FakeAPIResponse(
+                200, "", {"content-type": "application/json"}),
+            LEGACY_TYPEAHEAD_URL: _FakeAPIResponse(
+                200, LONDON_TYPEAHEAD_PAYLOAD),
+        }))
+        self.assertEqual(self._resolve(page), "REGION^87490")
+        self.assertEqual(
+            [url for url, _ in page.context.request.calls],
+            [LOS_TYPEAHEAD_URL, LEGACY_TYPEAHEAD_URL])
+        self.assertEqual(page.goto_calls, [])
+
+    def test_xml_body_on_los_falls_through_to_legacy_api(self):
+        # Same crash class, XML body instead of empty (the LOS
+        # endpoint answers XML without Accept: application/json).
+        page = _FakePage(api_request=_FakeAPIRequest(by_url={
+            LOS_TYPEAHEAD_URL: _FakeAPIResponse(
+                200, "<html><title>Forbidden</title></html>",
+                {"content-type": "text/html"}),
+            LEGACY_TYPEAHEAD_URL: _FakeAPIResponse(
+                200, LONDON_TYPEAHEAD_LOS_PAYLOAD),
+        }))
+        self.assertEqual(self._resolve(page), "REGION^87490")
+
+    def test_los_403_then_legacy_api_succeeds(self):
+        page = _FakePage(api_request=_FakeAPIRequest(by_url={
+            LOS_TYPEAHEAD_URL: _FakeAPIResponse(403, "<html>Forbidden</html>"),
+            LEGACY_TYPEAHEAD_URL: _FakeAPIResponse(
+                200, LONDON_TYPEAHEAD_LOS_PAYLOAD),
+        }))
+        self.assertEqual(self._resolve(page), "REGION^87490")
+        self.assertEqual(page.goto_calls, [])
 
     def test_falls_back_to_same_origin_fetch_when_api_request_raises(self):
         page = _FakePage(
             api_request=_FakeAPIRequest(exc=RuntimeError("boom")),
-            evaluate_payload=LONDON_TYPEAHEAD_PAYLOAD)
+            evaluate_payload={"status": 200,
+                              "text": LONDON_TYPEAHEAD_LOS_PAYLOAD})
         self.assertEqual(self._resolve(page), "REGION^87490")
         self.assertEqual(page.goto_calls, ["https://www.rightmove.co.uk/"])
         self.assertEqual(len(page.evaluate_calls), 1)
@@ -574,16 +703,15 @@ class TestResolveLocationIdentifier(unittest.TestCase):
         page = _FakePage(
             api_request=_FakeAPIRequest(
                 response=_FakeAPIResponse(403, "<html>Forbidden</html>")),
-            evaluate_payload=LONDON_TYPEAHEAD_PAYLOAD)
+            evaluate_payload={"status": 200,
+                              "text": LONDON_TYPEAHEAD_PAYLOAD})
         self.assertEqual(self._resolve(page), "REGION^87490")
 
-    def test_no_match_raises_clear_error(self):
-        # Empty suggestion list: pick_typeahead_suggestion returns
-        # None. (A non-empty list falls back to its first entry by
-        # design — the endpoint already ranks by relevance — so the
-        # no-match error only triggers on an empty result.)
-        page = _FakePage(api_request=_FakeAPIRequest(
-            response=_FakeAPIResponse(200, "[]")))
+    def test_no_match_on_all_paths_raises_clear_error(self):
+        page = _FakePage(
+            api_request=_FakeAPIRequest(
+                response=_FakeAPIResponse(200, "[]")),
+            evaluate_payload={"status": 200, "text": "[]"})
         with self.assertRaises(ValueError) as ctx:
             self._resolve(page)
         self.assertIn("no area matching 'London'", str(ctx.exception))
