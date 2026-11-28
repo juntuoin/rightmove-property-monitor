@@ -799,7 +799,11 @@ stays pushed, no-URL item pushed without a load call, mixed
 summary line exact). `npx -y apify-cli validate-schema`:
 input valid, output valid (schemas untouched).
 
-**Push: TODO — commit + push via AWS (see worker report).**
+**Push: done 2026-11-28 — commit a536a60 (HEAD 69490e1 ->
+a536a60, verified with `git ls-remote`).** Files synced to the
+AWS working copy (`/home/muse/rightmove-property-monitor/`,
+md5-verified identical to local); pushed from a fresh AWS clone
+(`/home/muse/rm-push-r8`).
 
 **NOT verified (platform trial must confirm):** whether a
 detail page now loads as real within 60s (the challenge /
