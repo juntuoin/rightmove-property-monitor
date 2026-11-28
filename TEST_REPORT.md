@@ -51,6 +51,8 @@ there was no standalone How section, and the README's suggested
 **Tests:** no code changed, full suite re-run to confirm no
 regression — **107 passed, 30 subtests passed**, identical locally
 (`/tmp/rm-venv`, pytest) and on AWS (`/tmp/rea-probe-venv`).
+Pushed to GitHub as b3d3463 (HEAD a8e46d9 -> b3d3463, verified via
+`git ls-remote`).
 
 ## Round 12 — list-only: detail stage deleted (2026-11-28, user decided)
 
