@@ -550,8 +550,11 @@ unmapped lists (unknown-city typeahead now exercises "York");
 `_FakeAPIRequest.get` accepts the `timeout` kwarg and sequence
 entries may be exceptions (models the warmed-retry timeout).
 
-**Push: this commit — HEAD verified with `git ls-remote` after
-push (hash recorded in the follow-up TEST_REPORT note below).**
+**Push: done 2026-11-28 — commit 642a7fc (HEAD 92a8f60 ->
+642a7fc, verified with `git ls-remote`).** Files synced to the
+AWS working copy (`/home/muse/rightmove-property-monitor/`,
+md5-verified identical to local); pushed from a fresh AWS clone
+(`/home/muse/rm-push-r5`).
 
 **NOT verified (platform trial must confirm):** whether the
 detail loads survive at all on the next trial (the 0.0.5
