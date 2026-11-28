@@ -811,3 +811,149 @@ no-data question is still open — the next trial's evidence
 suffix will say which); whether 10 rows land in the dataset
 when details challenge (streaming push) and the run finishes
 inside 300s.
+
+## Round 9 — evidence suffix was wired to the wrong branches; detail page is a fast-loading priced page with no data tag (2026-11-28)
+
+**Platform re-trial of build 0.0.8 (three cities, London /
+Leeds / York,住宅 GB + UNBLOCKER, all Succeeded):** 10 rows per
+city, priceHistory still 0/30. Detail outcome identical on all
+three: `detail_challenge` 0, `detail_no_next_data` 10,
+`detail_load_failed` 0. Summary line:
+`details: 10 attempted, 10 loaded, 0 with priceHistory>0,
+0 loaded but no history on page, 0 history present but
+unparsed, 10 loaded but no __NEXT_DATA__, 0 challenged,
+0 failed to load`. Three rounds took 80s / 37s / 96s; a single
+detail took 2–5.5s. The logs contained only the final
+`Done: 10 listings pushed` line — no per-row push lines. And
+the round-8 evidence suffix appeared NOWHERE in the log: every
+non-real detail line was the bare
+`(next_data=False, history_keys=[], history_lists=0,
+raw_entries=0, parsed=0)`.
+
+**Task 1 — root cause (reproduced locally, not assumed).**
+The suffix was wired only into the challenge branch and the
+else (not-real-page) branch of `_enrich_details_and_push`.
+The LOADED branch — `log(_format_detail_log(item["id"],
+outcome, diagnosis))` — had no suffix call at all. The trial's
+summary proves all 10 details went through the loaded branch
+(only that branch increments `loaded`): each page passed
+`_is_real_detail_page` via the price + Rightmove-title fallback
+while `_extract_next_data` returned None, so the diagnosis
+outcome was `detail_no_next_data` *inside* the loaded branch.
+Round 8's own test never covered that path:
+`test_plain_page_without_next_data_counts_no_next_data` used a
+title "Something else" with no price, which falls into the
+else branch (suffix present). A fake-page repro of the exact
+trial shape (priced page, Rightmove title, no `__NEXT_DATA__`)
+logged the bare line before the fix and the suffixed line
+after it. **Fix:** the suffix is now appended to EVERY detail
+line — loaded branch (all four outcomes), challenge branch,
+else branch, and the timeout / exception branches, where it
+honestly records `HTTP None, title '', html_len=0,
+saw_challenge=false` (no page was ever obtained). A new test
+pins the 0.0.8 trial shape line-for-line (status, title,
+html_len, `next_data_substring=false`, `saw_challenge=false`).
+
+**Task 2 — what the detail page is (from the trial's own
+numbers, not guessed).**
+- Detail URL construction is CORRECT, no change: the search
+  payload itself ships `propertyUrl: "/properties/<id>"`
+  (probe-verified fixture), and `normalize_property` builds
+  `https://www.rightmove.co.uk/properties/<id>` from it (or
+  from the id as fallback). That is Rightmove's canonical
+  detail URL; no query parameter is needed (the
+  `#/?channel=RES_BUY` fragment is client-side routing state).
+- The page is NOT a blank shell and NOT a hanging challenge:
+  2–5.5s per detail against a 60s budget means
+  `_is_real_detail_page` passed on the FIRST poll read — each
+  page already carried a £ price and a Rightmove / "for sale"
+  title within seconds. A blank shell would have polled the
+  full 60s (no price, no matching title); a JS challenge would
+  show markers and `saw_challenge=true`.
+- What is still genuinely UNKNOWN (locally indistinguishable,
+  no conclusion guessed): whether the `__NEXT_DATA__` tag is
+  present but shaped so the extractor misses it, or the page
+  carries no data tag at all (consent interstitial / "property
+  no longer available" / lightweight shell). Two defensive
+  changes, neither of which assumes an answer: (a)
+  `_NEXT_DATA_RE` is now attribute-order tolerant
+  (`<script[^>]*\bid="__NEXT_DATA__"[^>]*>` — the old regex
+  required `id` immediately after `<script `, so a tag with
+  `type` first would parse as absent; the search-page tag form
+  is probe-verified, the detail-page tag form never was);
+  (b) the evidence suffix gains `next_data_substring` —
+  whether the literal `__NEXT_DATA__` occurs anywhere in the
+  HTML at all. A new test pins the flag both ways (substring
+  in body text but no parseable tag → `true`;
+  priced page with no occurrence → `false`).
+- `_load_real_page`'s detail判定 is unchanged: `is_real=
+  _is_real_detail_page`, goto status is the final response
+  status (Playwright follows redirects, so a 301/302 chain
+  still ends in 200 — status alone cannot prove a redirect;
+  title + html_len + substring are the discriminators).
+
+**Evidence guide for the next trial — read one detail line
+like this:**
+
+| Line shows | It means |
+|---|---|
+| `HTTP 200`, title `3 bed … for sale … \| Rightmove`, `html_len` tens of KB, `next_data_substring=true`, `next_data=False` | Tag IS on the page but the extractor still misses it → parser gap (tag shape / JSON), not the page. Next fix is in `_extract_next_data` / the parse, and the trial should also capture the raw tag form. |
+| `HTTP 200`, property-like title, `html_len` tens of KB, `next_data_substring=false` | A real-looking detail page that genuinely carries no data tag → page-shape change on Rightmove's side (or a server-rendered variant without `__NEXT_DATA__`). Next fix is a different data source on the page (DOM / embedded JSON-LD / API). |
+| `HTTP 200`, title is a consent / cookie title (e.g. contains "cookie", "consent", "privacy"), `html_len` small (a few KB) | Consent interstitial — the page never reached the listing. Next fix is consent handling (or the proxy session), not the parser. |
+| Title is a search-page title (`… Properties For Sale … \| Rightmove`) or a generic Rightmove home title | The detail URL redirected away from the listing (removed / moved property, or URL form rejected). Next fix is the URL form. |
+| `HTTP 403` / `54113` / `saw_challenge=true` | Edge block / challenge after all (first time it would appear on a detail load — the 0.0.8 trial showed none). |
+| `detail_load_failed` + `(HTTP None, …, html_len=0, …)` | goto / exception / timeout — no page at all, same as rounds 5–7. Check `browser_alive=` / `page_closed=` on the same line. |
+
+**Task 3 — budgets re-verified (code + tests, not assumed).**
+Constants exist and are wired: `DETAIL_TIMEOUT_S = 60`,
+`DETAIL_STAGE_BUDGET_S = 210`,
+`DETAIL_HARD_TIMEOUT_GRACE_S = 10`; `run_browser` passes
+`budget_s=DETAIL_TIMEOUT_S` into `_load_real_page` for every
+detail; `_enrich_details_and_push` wraps each load in
+`asyncio.wait_for(..., timeout=70)` and checks the stage
+deadline before each item, pushing the remainder unenriched.
+New slow-page test: a fake detail load that sleeps 0.3s and
+would then return a priced no-`__NEXT_DATA__` page, with
+`detail_timeout_s=0.05` / grace 0.05, is cut by the hard
+backstop (elapsed < 2s), counts `failed`, and the row is still
+pushed with empty `priceHistory`. Pre-existing round-8 tests
+already pin: never-real page returns within budget at loader
+level; goto timeout and poll waits capped at the remaining
+budget; stage budget with a fake clock pushes the remainder
+unenriched; platform kill propagates but earlier rows survive.
+The 0.0.8 trial is consistent with budgets working: no 60s
+budget ever fired because every detail resolved in 2–5.5s
+(the real-page check passed on first read). Note (not fixed
+here): search-page loads have no budget and no `wait_for`
+(their final `page.content()` / `title()` reads are
+unbounded) — the search page loaded fine in every trial, so
+this stays out of scope.
+
+**Task 4 — streaming push: code was already correct, log
+proof was missing.** `_enrich_details_and_push` pushes each
+item immediately after its detail attempt (verified in code;
+the 0.0.8 trial's 10 rows landing in the dataset is
+consistent, and the round-8 fake-collector tests already
+pinned it). What was missing was log evidence: the trial log
+had only the final `Done: 10 listings pushed` line, so
+streaming was unverifiable from the log. **Fix:** one
+`pushed <id>` line per pushed row, logged after each
+`await push(item)` — in the detail loop, in the no-URL
+branch, and in the stage-budget remainder loop (marked
+`(unenriched: stage budget exhausted)`). The pushed-line
+count in a trial log must now equal the row count, even if
+the run is killed mid-stage. New tests: 3 items → 3 pushed
+lines in order, each after its detail line; kill scenario →
+only the pre-kill pushed line appears; stage-budget scenario
+→ 4 pushed lines including the unenriched 4th.
+
+**Tests:** 157/157 local (`/tmp/rm-venv`) — 150 carried over +
+7 new (loaded-branch trial-shape line carries all 4 evidence
+fields + `next_data_substring=false`; substring-present-but-
+unparsed flagged `true`; `_extract_next_data` tolerates
+attributes before `id`; slow page cut by hard backstop and
+still pushed unenriched; each push logged in order; kill
+logs only rows pushed before the kill; stage budget logs
+pushed lines for the unenriched remainder). AWS run: 157/157 on
+AWS (`/tmp/rea-probe-venv`), md5-verified identical to local.
+Schemas untouched (no input/output change; log lines only).

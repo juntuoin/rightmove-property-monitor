@@ -28,6 +28,7 @@ from src.main import (  # noqa: E402
     _challenge_present,
     _detail_evidence_suffix,
     _enrich_details_and_push,
+    _extract_next_data,
     _failed_detail_diagnosis,
     _format_detail_log,
     _is_real_detail_page,
@@ -1850,7 +1851,8 @@ class TestDetailEvidenceSuffixRound8(unittest.TestCase):
         self.assertEqual(
             suffix,
             "(HTTP 200, title 'Please verify you are a human', "
-            f"html_len={len(RM_CHALLENGE_HTML)}, saw_challenge=true)")
+            f"html_len={len(RM_CHALLENGE_HTML)}, "
+            "next_data_substring=false, saw_challenge=true)")
 
     def test_suffix_tolerates_missing_values(self):
         suffix = _detail_evidence_suffix(None, None, "", False)
@@ -2048,6 +2050,220 @@ class TestEnrichDetailsAndPushRound8(unittest.TestCase):
             "1 challenged, 0 failed to load")
         self.assertEqual(counts["loaded"], 1)
         self.assertEqual(counts["challenged"], 1)
+
+
+class TestDetailEvidenceRound9(unittest.TestCase):
+    """Round 9: the 0.0.8 trial shape.
+
+    The build 0.0.8 re-trial (three cities, 10 rows each) came
+    back with priceHistory 0/30 and NO evidence suffix anywhere
+    in the log — every detail line was the bare
+    "(next_data=False, history_keys=[], ...)". Root cause: the
+    suffix was wired only into the challenge and else branches,
+    but all 10 details per city went through the LOADED branch
+    (summary: "10 loaded"): the page passed
+    _is_real_detail_page via price + Rightmove title while
+    _extract_next_data returned None. These tests pin the
+    trial shape (priced page, Rightmove title, no __NEXT_DATA__)
+    through the loaded branch and require the suffix on its
+    line, plus the new next_data_substring flag that tells
+    "tag present but unparsed" from "no tag at all".
+    """
+
+    # The 0.0.8 trial shape: loads fast (goto OK, 200), carries
+    # a GBP price and a Rightmove title, but no __NEXT_DATA__.
+    PRICED_NO_NEXT_DATA = (
+        "<html><head><title>3 bed house for sale in London | Rightmove"
+        "</title></head><body><span>£550,000</span><p>Some text.</p>"
+        "</body></html>"
+    )
+    # Same shape, but the literal __NEXT_DATA__ DOES occur in the
+    # HTML (body text, not a parseable script tag): the tag is
+    # present as a string yet the extractor finds nothing.
+    SUBSTRING_BUT_UNPARSED = (
+        "<html><head><title>3 bed house for sale in London | Rightmove"
+        "</title></head><body><span>£550,000</span>"
+        "<p>__NEXT_DATA__ is missing</p></body></html>"
+    )
+
+    def _run(self, items, load_detail, **kwargs):
+        pushed: list[dict] = []
+        logs: list[str] = []
+
+        async def push(item):
+            pushed.append(item)
+
+        def log(msg):
+            logs.append(msg)
+
+        counts = asyncio.run(_enrich_details_and_push(
+            items, load_detail=load_detail, push=push, log=log, **kwargs))
+        return pushed, logs, counts
+
+    def test_loaded_branch_no_next_data_line_carries_evidence(self):
+        # The exact 0.0.8 trial line, before this round:
+        # "detail 12345678: detail_no_next_data (next_data=False,
+        # history_keys=[], history_lists=0, raw_entries=0,
+        # parsed=0)" — no HTTP status, title, html_len or
+        # saw_challenge. The loaded branch must now carry them.
+        async def load(item):
+            return (self.PRICED_NO_NEXT_DATA,
+                    "3 bed house for sale in London | Rightmove", 200, False)
+
+        pushed, logs, counts = self._run(_round8_items(1), load)
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(counts["loaded"], 1)
+        self.assertEqual(counts["no_next_data"], 1)
+        self.assertEqual(counts["challenged"], 0)
+        self.assertEqual(counts["failed"], 0)
+        detail_lines = [l for l in logs
+                        if l.startswith("detail 10000000:")]
+        self.assertEqual(len(detail_lines), 1)
+        line = detail_lines[0]
+        self.assertIn("detail_no_next_data", line)
+        self.assertIn("(next_data=False, history_keys=[], "
+                      "history_lists=0, raw_entries=0, parsed=0)", line)
+        self.assertIn("HTTP 200", line)
+        self.assertIn("title '3 bed house for sale in London | Rightmove'",
+                      line)
+        self.assertIn(f"html_len={len(self.PRICED_NO_NEXT_DATA)}", line)
+        self.assertIn("next_data_substring=false", line)
+        self.assertIn("saw_challenge=false", line)
+
+    def test_substring_present_but_unparsed_is_flagged(self):
+        # Tag string present, extractor finds nothing: the suffix
+        # must say next_data_substring=true so the next trial can
+        # tell this apart from "no tag at all" (false).
+        async def load(item):
+            return (self.SUBSTRING_BUT_UNPARSED,
+                    "3 bed house for sale in London | Rightmove", 200, False)
+
+        _pushed, logs, counts = self._run(_round8_items(1), load)
+        self.assertEqual(counts["loaded"], 1)
+        self.assertEqual(counts["no_next_data"], 1)
+        line = [l for l in logs
+                if l.startswith("detail 10000000:")][0]
+        self.assertIn("next_data=False", line)
+        self.assertIn("next_data_substring=true", line)
+
+    def test_extract_next_data_tolerates_attribute_order(self):
+        # A detail page whose script tag carries attributes
+        # BEFORE id (e.g. type first) must still parse — the old
+        # regex required id immediately after "<script ".
+        payload = {"props": {"pageProps": {"propertyData": {
+            "priceHistory": [{"date": "2026-09-01", "price": 600000}]}}}}
+        html = (
+            "<html><head>"
+            '<script type="application/json" id="__NEXT_DATA__">'
+            + json.dumps(payload) +
+            "</script></head><body></body></html>"
+        )
+        data = _extract_next_data(html)
+        self.assertIsNotNone(data)
+        self.assertEqual(
+            data["props"]["pageProps"]["propertyData"]["priceHistory"],
+            [{"date": "2026-09-01", "price": 600000}])
+        # The old tag form still parses (no regression).
+        self.assertIsNotNone(_extract_next_data(RM_DETAIL_HTML))
+
+    def test_slow_page_cut_by_hard_backstop_and_still_pushed(self):
+        # Task 3: a slow detail page that never returns
+        # __NEXT_DATA__ must be cut by the per-detail timeout
+        # (hard backstop), not hang the stage — and the row must
+        # still be pushed, unenriched, without history.
+        import time
+
+        async def load(item):
+            await asyncio.sleep(0.3)
+            return (self.PRICED_NO_NEXT_DATA, "t", 200, False)
+
+        start = time.monotonic()
+        pushed, logs, counts = self._run(
+            _round8_items(1), load,
+            detail_timeout_s=0.05, hard_timeout_grace_s=0.05)
+        elapsed = time.monotonic() - start
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(pushed[0]["priceHistory"], [])
+        self.assertEqual(counts["failed"], 1)
+        self.assertEqual(counts["attempted"], 1)
+        self.assertIn("detail timed out after 0.05s", "\n".join(logs))
+        self.assertIn("detail_load_failed", "\n".join(logs))
+        self.assertLess(elapsed, 2.0)
+
+    def test_each_push_logged_in_order(self):
+        # Task 4: one "pushed <id>" line per pushed row, in
+        # order, each after its detail line — the next trial's
+        # log must prove streaming push directly.
+        async def load(item):
+            return (RM_DETAIL_HTML, "3 bed flat | Rightmove", 200, False)
+
+        pushed, logs, counts = self._run(_round8_items(3), load)
+        self.assertEqual(len(pushed), 3)
+        pushed_lines = [l for l in logs if l.startswith("pushed ")]
+        self.assertEqual(pushed_lines,
+                         ["pushed 10000000", "pushed 10000001",
+                          "pushed 10000002"])
+        detail_idx = [i for i, l in enumerate(logs)
+                      if l.startswith("detail 10000000:")][0]
+        pushed_idx = logs.index("pushed 10000000")
+        self.assertLess(detail_idx, pushed_idx)
+        self.assertIn("3 attempted, 3 loaded, 3 with priceHistory>0",
+                      logs[-1])
+
+    def test_platform_kill_logs_only_rows_pushed_before_kill(self):
+        # Same kill shape as the round-8 test, plus the log
+        # evidence: the pushed line for the 1st row is in the
+        # log, no pushed line exists for the row the kill hit.
+        calls: list[str] = []
+
+        async def load(item):
+            calls.append(item["id"])
+            if len(calls) == 2:
+                raise asyncio.CancelledError()
+            return (RM_DETAIL_HTML, "3 bed flat | Rightmove", 200, False)
+
+        pushed: list[dict] = []
+        logs: list[str] = []
+
+        async def push(item):
+            pushed.append(item)
+
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(_enrich_details_and_push(
+                _round8_items(3), load_detail=load,
+                push=push, log=logs.append))
+        self.assertEqual([p["id"] for p in pushed], ["10000000"])
+        self.assertIn("pushed 10000000", logs)
+        self.assertNotIn("pushed 10000001", logs)
+        self.assertNotIn("pushed 10000002", logs)
+
+    def test_stage_budget_logs_pushed_for_unenriched_remainder(self):
+        # Fake clock (same shape as the round-8 stage test): the
+        # 4th item is pushed unenriched when the budget runs out
+        # — and its pushed line must still appear, marked
+        # unenriched, so the log's pushed-line count equals the
+        # row count even when the stage is cut short.
+        clock = [1000.0]
+
+        def now():
+            return clock[0]
+
+        async def load(item):
+            clock[0] += 100
+            return (RM_DETAIL_HTML, "3 bed flat | Rightmove", 200, False)
+
+        items = _round8_items(4)
+        pushed, logs, counts = self._run(
+            items, load, stage_budget_s=210, now=now)
+        self.assertEqual([p["id"] for p in pushed],
+                         [it["id"] for it in items])
+        self.assertEqual(counts["attempted"], 3)
+        self.assertEqual(pushed[3]["priceHistory"], [])
+        pushed_lines = [l for l in logs if l.startswith("pushed ")]
+        self.assertEqual(len(pushed_lines), 4)
+        self.assertEqual(pushed_lines[3],
+                         "pushed 10000003 "
+                         "(unenriched: stage budget exhausted)")
 
 
 if __name__ == "__main__":

@@ -244,6 +244,50 @@ What is NOT verified yet (platform trial must confirm)
   after its detail attempt (or unenriched when the stage
   budget is exhausted), so a kill mid-stage keeps every row
   pushed so far. The list fetch itself is untouched.
+  Round 9 (2026-11-28): the build 0.0.8 re-trial (three cities,
+  10 rows each, all Succeeded) came back with priceHistory still
+  0/30 — and the round-8 evidence suffix NEVER appeared in the
+  log. Root cause, verified against this file: the suffix was
+  wired only into the challenge branch and the else
+  (not-real-page) branch of ``_enrich_details_and_push``, but
+  all 10 details per city went through the LOADED branch (the
+  summary says "10 loaded"): the pages passed
+  ``_is_real_detail_page`` via the price + Rightmove-title
+  fallback while ``_extract_next_data`` returned None, so the
+  diagnosis outcome was ``detail_no_next_data`` inside the
+  loaded branch — the one branch whose log call had no suffix.
+  Round 9 appends the suffix to EVERY detail line (loaded,
+  challenge, no-next-data, and the timeout/exception branches,
+  where it honestly records HTTP None / html_len=0 — no page
+  was ever obtained). The suffix also gains
+  ``next_data_substring``: whether the literal ``__NEXT_DATA__``
+  occurs in the HTML at all — the 0.0.8 log could not say
+  whether the tag was present but unparseable or absent
+  entirely. Two findings about the page itself, both from the
+  trial's own numbers (not guessed): the detail URL form
+  ``/properties/<id>`` is correct (it is the ``propertyUrl`` the
+  search payload itself ships, probe-verified), and the pages
+  were NOT blank shells or hanging challenges — 2–5.5s per
+  detail against a 60s budget means ``_is_real_detail_page``
+  passed on the first poll read, i.e. each page already carried
+  a £ price and a Rightmove/for-sale title within seconds. What
+  is still genuinely unknown (the next trial's evidence must
+  decide): whether the ``__NEXT_DATA__`` tag is present but
+  shaped so the extractor misses it — the regex is now
+  attribute-order tolerant (``<script[^>]*id="__NEXT_DATA__"...``)
+  as a defensive fix — or the page carries no data tag at all
+  (consent / interstitial / "no longer available" shell). The
+  TEST_REPORT's round-9 section is the evidence guide: which
+  title / html_len / status / substring value means which.
+  Round 9 also makes streaming push log-verifiable: one
+  ``pushed <id>`` line per pushed row (the 0.0.8 log had only
+  the final "Done: 10 listings pushed" line, so streaming was
+  unverifiable from the log even though the code already
+  streamed). Budgets re-verified this round (constants +
+  enforcement + a slow-page test): DETAIL_TIMEOUT_S=60 inside
+  ``_load_real_page``, hard backstop +10s in
+  ``_enrich_details_and_push``, stage budget 210s with the
+  remaining rows pushed unenriched.
 Rentals are a different search (different URL, weekly prices) and are
 deliberately out of scope for v0.1.0.
 """
@@ -573,7 +617,7 @@ async def resolve_attempt_proxy_url(proxy_configuration, session_id: str | None 
 # ---------------------------------------------------------------------------
 
 _NEXT_DATA_RE = re.compile(
-    r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S
+    r'<script[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S
 )
 
 
@@ -1728,11 +1772,23 @@ def _detail_evidence_suffix(http_status, title, html_text, saw_challenge) -> str
     suffix carries all four, so the next trial's line is
     evidence, not an inference. The title is page-controlled
     text, so it is whitespace-collapsed and truncated.
+    Round 9: ``next_data_substring`` — whether the literal
+    ``__NEXT_DATA__`` occurs anywhere in the HTML at all. The
+    build 0.0.8 trial's pages passed ``_is_real_detail_page``
+    (price + Rightmove title) yet ``_extract_next_data`` returned
+    None, and the log could not say whether the tag was present
+    but unparseable (tag shape / attribute order — the regex is
+    now order-tolerant, see ``_NEXT_DATA_RE``) or absent entirely
+    (shell / consent / interstitial page). True + next_data=False
+    means the tag is there and the extractor still misses it;
+    False means the page genuinely carries no data tag.
     """
     clean_title = " ".join(str(title or "").split())[:80]
+    substring = "__NEXT_DATA__" in (html_text or "")
     return (
         f"(HTTP {http_status}, title {clean_title!r}, "
         f"html_len={len(html_text or '')}, "
+        f"next_data_substring={str(substring).lower()}, "
         f"saw_challenge={str(bool(saw_challenge)).lower()})"
     )
 
@@ -1982,6 +2038,7 @@ async def _enrich_details_and_push(
         item = remaining.pop(0)
         if not item.get("listingUrl"):
             await push(item)
+            log(f"pushed {item['id']}")
             continue
         counts["attempted"] += 1
         try:
@@ -1995,8 +2052,10 @@ async def _enrich_details_and_push(
                 _failed_detail_diagnosis())
                 + f" (detail timed out after {detail_timeout_s:g}s "
                 f"(hard backstop {hard_timeout:g}s)"
-                + (f"; {liveness()}" if liveness else "") + ")")
+                + (f"; {liveness()}" if liveness else "") + ") "
+                + _detail_evidence_suffix(None, None, "", False))
             await push(item)
+            log(f"pushed {item['id']}")
             if delay_s:
                 await asyncio.sleep(delay_s)
             continue
@@ -2006,8 +2065,10 @@ async def _enrich_details_and_push(
                 item["id"], DETAIL_OUTCOME_LOAD_FAILED,
                 _failed_detail_diagnosis())
                 + f" ({exc}"
-                + (f"; {liveness()}" if liveness else "") + ")")
+                + (f"; {liveness()}" if liveness else "") + ") "
+                + _detail_evidence_suffix(None, None, "", False))
             await push(item)
+            log(f"pushed {item['id']}")
             if delay_s:
                 await asyncio.sleep(delay_s)
             continue
@@ -2024,7 +2085,20 @@ async def _enrich_details_and_push(
                 counts["parse_missed"] += 1
             else:  # detail_no_next_data
                 counts["no_next_data"] += 1
-            log(_format_detail_log(item["id"], outcome, diagnosis))
+            # Round 9: the loaded branch MUST carry the evidence
+            # suffix too. Round 8 wired it only into the challenge
+            # and else branches, but the build 0.0.8 trial's 10/10
+            # details went through THIS branch (page passed
+            # _is_real_detail_page via price + title, yet
+            # _extract_next_data returned None -> outcome
+            # detail_no_next_data, counts["loaded"] += 1) — so the
+            # trial log showed only the bare
+            # "(next_data=False, history_keys=[], ...)" line and no
+            # HTTP status / title / html_len / saw_challenge
+            # anywhere. Every detail line now carries the suffix.
+            log(_format_detail_log(item["id"], outcome, diagnosis)
+                + " " + _detail_evidence_suffix(
+                    http_status, title, html_text, saw_challenge))
         elif _challenge_present(html_text, title):
             counts["challenged"] += 1
             diagnosis = diagnose_detail_page(html_text)
@@ -2045,12 +2119,21 @@ async def _enrich_details_and_push(
                 + _detail_evidence_suffix(
                     http_status, title, html_text, saw_challenge))
         await push(item)
+        # Round 9: one "pushed <id>" line per pushed row, so the
+        # next trial's log proves streaming push directly — the
+        # build 0.0.8 trial's log had only the final "Done: 10
+        # listings pushed" line and no per-row push evidence, so
+        # "were rows pushed as they were processed" was
+        # unverifiable from the log. A platform kill mid-stage
+        # leaves every "pushed" line so far in the log.
+        log(f"pushed {item['id']}")
         if delay_s:
             await asyncio.sleep(delay_s)
     # Stage budget exhausted (or loop finished): push whatever was
     # never attempted, unenriched — a timeout must never lose rows.
     for item in remaining:
         await push(item)
+        log(f"pushed {item['id']} (unenriched: stage budget exhausted)")
     # One summary line so the trial log answers, at a glance, why
     # priceHistory is empty (round 4): if no_history dominates,
     # the pages genuinely carry no history; if parse_missed

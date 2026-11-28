@@ -89,7 +89,16 @@ v0.1.0 不做。
   每轮汇总计数 `detailsAttempted / detailsLoaded / detailsFailed …`
   在运行返回的 summary 对象里，不在行里）。Round 6 失败行再多记浏览器
   存活探针（`browser_alive=…`, `page_closed=…`），下一轮日志能分清浏览
-  器死了还是只有页面死了。
+  器死了还是只有页面死了。Round 8 每行非真实详情再附证据后缀（HTTP
+  状态、标题、html_len、saw_challenge）；Round 9 补上 0.0.8 复试暴露的
+  漏接：证据后缀只接了挑战分支和 else 分支，10 条全走 loaded 分支
+  （页面带价 + Rightmove 标题、但无 `__NEXT_DATA__`）的那行反而没有
+  后缀——现在每条详情行都有后缀，另加 `next_data_substring`（字面
+  `__NEXT_DATA__` 是否在 HTML 里出现过）以区分“标签在但解析不到”
+  与“页面根本没有数据标签”；`_NEXT_DATA_RE` 改为属性顺序容忍
+  （`type` 在 `id` 前的 script 标签也能解析）。每推一行记一条
+  `pushed <id>`，日志里的 pushed 行数须等于行数（流式推送的直接证据；
+  预算耗尽后补推的标 `(unenriched: stage budget exhausted)`）。
   详情解析另加递归回退：价格历史不在候选键路径下时，全文搜
   `__NEXT_DATA__` 里任何能归一化出带价条目的 history 列表。
 
