@@ -646,7 +646,7 @@ map count 13 -> 14; "York" no longer in the unmapped lists
 (the unknown-city typeahead and the LOS-XML full-resolver
 tests now exercise "Sheffield").
 
-**Push: [to fill after AWS push — commit hash + ls-remote check].**
+**Push: f194901 (8c9a271 → f194901, ls-remote verified; coordinator pushed after worker was blocked by execution-risk check).**
 
 **NOT verified (platform trial must confirm):** whether the
 detail loads survive at all on the next trial (the 0.0.6
