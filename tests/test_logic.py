@@ -31,6 +31,7 @@ from src.main import (  # noqa: E402
     _extract_next_data,
     _failed_detail_diagnosis,
     _format_detail_log,
+    _format_detail_structure_log,
     _is_real_detail_page,
     _is_real_page,
     _is_unblocker_proxy,
@@ -45,6 +46,7 @@ from src.main import (  # noqa: E402
     compute_new_or_changed,
     dedupe_items,
     diagnose_detail_page,
+    diagnose_detail_page_structure,
     enrich_from_detail,
     extract_search_listings,
     find_price_history_lists,
@@ -2117,8 +2119,16 @@ class TestDetailEvidenceRound9(unittest.TestCase):
         self.assertEqual(counts["challenged"], 0)
         self.assertEqual(counts["failed"], 0)
         detail_lines = [l for l in logs
-                        if l.startswith("detail 10000000:")]
+                        if l.startswith("detail 10000000:")
+                        and "page-structure" not in l]
         self.assertEqual(len(detail_lines), 1)
+        # Round 10: the same loaded no-next-data case also logs
+        # one page-structure line right after the detail line
+        # (this fixture page has no <script> tags at all).
+        structure_lines = [l for l in logs if "page-structure" in l]
+        self.assertEqual(len(structure_lines), 1)
+        self.assertIn("scripts=0", structure_lines[0])
+        self.assertIn("priceHistory=false", structure_lines[0])
         line = detail_lines[0]
         self.assertIn("detail_no_next_data", line)
         self.assertIn("(next_data=False, history_keys=[], "
@@ -2264,6 +2274,173 @@ class TestDetailEvidenceRound9(unittest.TestCase):
         self.assertEqual(pushed_lines[3],
                          "pushed 10000003 "
                          "(unenriched: stage budget exhausted)")
+
+
+class TestDetailPageStructureRound10(unittest.TestCase):
+    """Round 10: the 0.0.9 trial proved the detail page is real
+    (HTTP 200, property title, 400–890 KB) yet carries no
+    __NEXT_DATA__ at all — so the Actor now logs what IS on the
+    page. Diagnosis only: no parse target is added, no key is
+    invented. The fixture below is synthetic (it only exercises
+    the inventory code); it claims nothing about Rightmove's real
+    page shape."""
+
+    # 0.0.9-shaped page: priced, Rightmove title, no __NEXT_DATA__.
+    # One JSON-LD block, one inline JSON blob that happens to
+    # contain the literal "priceHistory" under an unguessed key,
+    # one external script, and visible "Added on / Reduced on"
+    # date lines in the body.
+    RM_STRUCTURE_HTML = (
+        "<html><head><title>3 bed flat for sale | Rightmove</title>"
+        '<script type="application/ld+json">'
+        '{"@type": "RealEstateListing"}'
+        "</script>"
+        '<script src="https://static.rightmove.co.uk/bundle.js?v=1">'
+        "</script>"
+        '<script type="application/json">'
+        '{"someState": {"priceHistory": [{"date": "2026-09-01", '
+        '"price": 600000}]}, "otherState": {"a": 1}}'
+        "</script>"
+        "</head><body><p>£550,000</p>"
+        "<p>Added on 01 September 2026</p>"
+        "<p>Reduced on 01 November 2026</p>"
+        "</body></html>"
+    )
+
+    def _run(self, items, load_detail, **kwargs):
+        pushed: list[dict] = []
+        logs: list[str] = []
+
+        async def push(item):
+            pushed.append(item)
+
+        def log(msg):
+            logs.append(msg)
+
+        counts = asyncio.run(_enrich_details_and_push(
+            items, load_detail=load_detail, push=push, log=log, **kwargs))
+        return pushed, logs, counts
+
+    def test_empty_html_never_raises(self):
+        structure = diagnose_detail_page_structure("")
+        self.assertEqual(structure["script_count"], 0)
+        self.assertEqual(structure["scripts"], [])
+        self.assertEqual(structure["json_ld_types"], [])
+        self.assertEqual(structure["largest_inline_scripts"], [])
+        self.assertTrue(structure["contains"])
+        self.assertFalse(any(structure["contains"].values()))
+        self.assertIn("page-structure", _format_detail_structure_log(
+            "1", structure))
+
+    def test_009_shape_page_inventory(self):
+        structure = diagnose_detail_page_structure(self.RM_STRUCTURE_HTML)
+        self.assertEqual(structure["script_count"], 3)
+        self.assertEqual(structure["json_ld_types"], ["RealEstateListing"])
+        ext = [s for s in structure["scripts"] if s["src"]]
+        self.assertEqual(len(ext), 1)
+        self.assertIn("bundle.js", ext[0]["src"])
+        self.assertNotIn("?v=1", ext[0]["src"])  # query stripped
+        self.assertTrue(structure["contains"]["priceHistory"])
+        self.assertFalse(structure["contains"]["soldPrice"])
+        self.assertFalse(structure["contains"]["__next_f"])
+        self.assertTrue(structure["contains"]["application/ld+json"])
+        self.assertTrue(structure["contains"]["reduced on"])
+        self.assertTrue(structure["contains"]["added on"])
+        self.assertFalse(structure["contains"]["price history"])
+        # Largest inline script is the JSON blob (object, top keys
+        # are the blob's own keys — no carrier name is asserted).
+        largest = structure["largest_inline_scripts"][0]
+        self.assertEqual(largest["json_kind"], "object")
+        self.assertIn("someState", largest["json_top_keys"])
+        line = _format_detail_structure_log("12345678", structure)
+        self.assertIn("detail 12345678: page-structure", line)
+        self.assertIn("scripts=3", line)
+        self.assertIn("RealEstateListing", line)
+        self.assertIn("priceHistory=true", line)
+        self.assertIn("soldPrice=false", line)
+
+    def test_json_ld_graph_and_list_forms(self):
+        html = (
+            '<script type="application/ld+json">{"@graph": ['
+            '{"@type": "Product"}, {"@type": ["Offer", "Thing"]}]}'
+            "</script>"
+            '<script type="application/ld+json">[{"@type": "Product"}]'
+            "</script>"
+        )
+        structure = diagnose_detail_page_structure(html)
+        # @type values deduplicated, order preserved.
+        self.assertEqual(structure["json_ld_types"],
+                         ["Product", "Offer", "Thing"])
+
+    def test_malformed_blocks_never_raise(self):
+        html = (
+            '<script type="application/ld+json">{not json</script>'
+            "<script>var x = 1;"
+            "<html><head><title>broken</title></head><body>"
+            "<p>£500,000</p></body></html>"
+        )
+        structure = diagnose_detail_page_structure(html)
+        self.assertEqual(structure["json_ld_types"], [])
+        self.assertEqual(structure["script_count"], 1)
+        line = _format_detail_structure_log("1", structure)
+        self.assertIn("page-structure", line)
+
+    def test_script_cap(self):
+        html = "".join(
+            f'<script src="/s{i}.js"></script>' for i in range(60))
+        structure = diagnose_detail_page_structure(html)
+        self.assertEqual(structure["script_count"], 60)
+        self.assertEqual(len(structure["scripts"]), 50)
+        line = _format_detail_structure_log("1", structure)
+        self.assertEqual(line.count("/s"), 30)
+
+    def test_structure_does_not_change_parsing(self):
+        # The fixture page literally contains "priceHistory" in an
+        # inline blob — the parser must STILL return nothing: the
+        # structure diagnosis never feeds parsing, so no new carrier
+        # is smuggled in through the back door.
+        detail = parse_detail_html(self.RM_STRUCTURE_HTML)
+        self.assertEqual(detail["priceHistory"], [])
+        self.assertIsNone(detail["description"])
+        self.assertIsNone(detail["soldPrice"])
+
+    def test_wiring_loaded_branch_logs_structure_line(self):
+        async def load(item):
+            return (self.RM_STRUCTURE_HTML,
+                    "3 bed flat for sale | Rightmove", 200, False)
+
+        pushed, logs, counts = self._run(_round8_items(1), load)
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(pushed[0]["priceHistory"], [])
+        self.assertEqual(counts["no_next_data"], 1)
+        self.assertEqual(counts["loaded"], 1)
+        joined = "\n".join(logs)
+        self.assertIn("detail_no_next_data", joined)
+        structure_lines = [l for l in logs if "page-structure" in l]
+        self.assertEqual(len(structure_lines), 1)
+        detail_idx = next(i for i, l in enumerate(logs)
+                          if "detail_no_next_data" in l)
+        struct_idx = logs.index(structure_lines[0])
+        self.assertGreater(struct_idx, detail_idx)
+        self.assertIn("RealEstateListing", structure_lines[0])
+        self.assertIn("priceHistory=true", structure_lines[0])
+
+    def test_wiring_history_ok_logs_no_structure_line(self):
+        async def load(item):
+            return (RM_DETAIL_HTML, "3 bed flat | Rightmove", 200, False)
+
+        _pushed, logs, counts = self._run(_round8_items(1), load)
+        self.assertEqual(counts["with_history"], 1)
+        self.assertFalse([l for l in logs if "page-structure" in l])
+
+    def test_wiring_challenge_logs_no_structure_line(self):
+        async def load(item):
+            return (RM_CHALLENGE_HTML,
+                    "Please verify you are a human", 200, True)
+
+        _pushed, logs, counts = self._run(_round8_items(1), load)
+        self.assertEqual(counts["challenged"], 1)
+        self.assertFalse([l for l in logs if "page-structure" in l])
 
 
 if __name__ == "__main__":

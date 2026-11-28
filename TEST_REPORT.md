@@ -957,3 +957,151 @@ logs only rows pushed before the kill; stage budget logs
 pushed lines for the unenriched remainder). AWS run: 157/157 on
 AWS (`/tmp/rea-probe-venv`), md5-verified identical to local.
 Schemas untouched (no input/output change; log lines only).
+
+## Round 10 — detail page carries no data tag at all; page-structure diagnosis added (2026-11-28)
+
+**Platform re-trial of build 0.0.9 (three cities, London /
+Leeds / York, 10 rows each, all Succeeded):** priceHistory still
+0/30 — but this time the round-9 evidence suffix DID appear on
+every detail line: HTTP 200, a real property title, `html_len`
+400,000–890,000, `next_data_substring=false`,
+`saw_challenge=false`. That closes the question round 9 left
+open, and the verdict is now a **page-shape fact, not a parser
+suspicion**: the detail page is a real, large, priced listing
+page that genuinely carries no `__NEXT_DATA__` tag at all. Not
+a parser miss (the tag literal is absent from the HTML, not
+present-but-unparseable — the round-9 attribute-order-tolerant
+regex would have caught a shaped tag), not a consent /
+interstitial page (those are a few KB, not 400–890 KB), not a
+redirect (Playwright reports the final status; title + price +
+length are a listing page's), not an edge block (200, no
+challenge markers).
+
+**Task 1 — local audit: no second carrier can be named from
+local evidence.** Checked, in order:
+
+- `src/main.py` detail paths: `_extract_next_data` (the only
+  reader — `__NEXT_DATA__` regex, round-9 order-tolerant),
+  `parse_detail_next_data` (candidate paths under
+  `props.pageProps.propertyData` / `property` / `data` plus the
+  round-4 recursive `find_price_history_lists` fallback),
+  `diagnose_detail_page`, `_is_real_detail_page`, and the
+  enrichment flow in `_enrich_details_and_push`. Every one of
+  them assumes the tag; none reads any other carrier — so there
+  is no second parse path hiding in the code that the trial
+  failed to exercise.
+- Fixtures: the probe repo
+  (`~/workspace/apify/housing-probe-rightmove/`) only ever
+  fetched **search** pages. Its fixture property objects
+  (`RM_PROP_A/B`) carry id / price / bedrooms / bathrooms /
+  propertyType / displayAddress / propertyUrl / lat-lng — no
+  priceHistory key — and its `__NEXT_DATA__` verdict
+  (`props.pageProps.searchResults.properties`, 24 listings) is
+  search-only. No real detail HTML exists in any local fixture,
+  report, or `/tmp` probe dump (the 2026-11-27 tier-1 probe got
+  Varnish 403 on every Rightmove request from a datacenter IP,
+  so no detail page could ever have been saved locally).
+- The tier-1 probe report confirms the same: detail-page data
+  location was "未确认" there too; Rightmove's Land Registry
+  sold prices are the only history the report mentions, and
+  only as public background, not as observed page content.
+- A web search for Rightmove detail-page HTML structure
+  returned no authoritative page source: the hits are a
+  third-party API page (ReefAPI — its `property_detail`
+  mentions a dated "Added on / Reduced on" line, a vendor
+  claim, not Rightmove HTML), a vendor API page (dataguru —
+  lists a `listing_history` field in *its own* response
+  schema), a dataset page (Hugging Face — data from search
+  `__NEXT_DATA__`, not detail pages), and a browser-extension
+  listing. None of these names a verifiable carrier in
+  Rightmove's own HTML, so **none of them was used as a parse
+  target** — implementing a parser off a vendor's field list
+  would be inventing a data source to save priceHistory, which
+  this round explicitly refuses to do.
+
+**Conclusion of task 1: undetermined, not unobtainable.** The
+data carrier is unknown because there is no local observation
+of a detail page's HTML, not because the page was shown to
+carry nothing. The 400–890 KB of HTML must contain *something*
+— the page renders a price, a title, photos, a description —
+but whether any of it is a structured history (a JSON blob
+under an unguessed key, JSON-LD, RSC flight data) or only
+visible DOM text ("Added on / Reduced on" date lines) cannot
+be told without seeing the page's script inventory. That is
+exactly what round 10 collects.
+
+**Fix (round 10) — diagnosis only, zero parse-logic change:**
+
+- New `diagnose_detail_page_structure(html_text)` (pure, never
+  raises): script inventory — every `<script>` tag's id / type /
+  src (shortened to host+path, query stripped) / body length
+  (dict capped at 50 entries); JSON-LD `@type` values
+  (deduplicated; bare object, top-level list, and `@graph`
+  forms); the 3 largest inline scripts described as JSON kind
+  (object / array / not-json) + top-level keys (capped at 25)
+  + first 80 chars of collapsed source for non-JSON blobs;
+  presence flags for markers this codebase already names
+  (`priceHistory`, `priceChanges`, `priceChangeHistory`,
+  `soldPrice`, `propertyData`) plus framework-generic ones
+  (`__next_f` — the Next.js App Router flight-payload marker;
+  `application/ld+json` — the generic structured-data script
+  type) plus the visible date lines (`price history`,
+  `reduced on`, `added on`, case-insensitive). No
+  Rightmove-specific key is asserted anywhere in the function:
+  it reports what is present, it does not claim a carrier.
+- New `_format_detail_structure_log(item_id, structure)`: one
+  line, `detail <id>: page-structure scripts=N […] json_ld_types=[…]
+  largest=[len=… <kind> keys=[…] …] contains={marker=bool, …}`,
+  script list capped at 30 entries so the line stays a few KB.
+- Wiring in `_enrich_details_and_push`: the structure line is
+  logged exactly when a loaded detail page has no
+  `__NEXT_DATA__` — in the loaded branch when the outcome is
+  `detail_no_next_data`, and in the else (loaded-but-not-real)
+  branch. History-OK pages and challenge pages log no structure
+  line. `parse_detail_html` / `parse_detail_next_data` /
+  `enrich_from_detail` are untouched: a page without the tag
+  still yields empty priceHistory, and the structure diagnosis
+  never feeds the parser.
+- Module docstring records the round-9 verdict and the
+  four-way fork the next trial's structure line must decide
+  (see the evidence guide below). README notes the new line.
+
+**Tests:** 166/166 local (`/tmp/rm-venv`) — 157 carried over +
+9 new (`TestDetailPageStructureRound10`: empty HTML never
+raises with all-False markers; the 0.0.9-shaped synthetic
+fixture inventories 3 scripts, JSON-LD type, external src with
+query stripped, `priceHistory=true` / `soldPrice=false`,
+`reduced on` / `added on` detected; JSON-LD `@graph` + list
+forms deduplicated; malformed JSON-LD and unclosed script
+never raise; 60-script page caps the dict at 50 and the log
+line at 30 entries; **structure diagnosis does not change
+parsing** — a fixture page literally containing the string
+`priceHistory` in an inline blob still parses to empty
+priceHistory; wiring: loaded-branch no-next-data logs exactly
+one `page-structure` line after the detail line, history-OK
+and challenge pages log none). One pre-existing round-9 test
+was updated (not weakened): it counted lines starting with
+`detail 10000000:` and now excludes the `page-structure` line
+while asserting the structure line exists with `scripts=0`.
+AWS run: 166/166 on AWS (`/tmp/rea-probe-venv`), md5-verified
+identical to local. Schemas untouched (no input/output change;
+log lines only).
+
+**Evidence guide for the next trial — read one
+`page-structure` line like this:**
+
+| Line shows | It means | Next fix |
+|---|---|---|
+| A large inline JSON blob whose `keys=[…]` include a history-shaped list (e.g. a key from `PRICE_HISTORY_KEYS`, or a list of dated price entries under an unguessed key) | The carrier is that blob; the tag is gone but the data is still structured on the page | Round 11 parses that blob by its observed top-level keys (named from the log, not guessed) |
+| `json_ld_types=[…]` non-empty, no history-shaped blob, `contains priceHistory=false` | Structured data exists but is JSON-LD only (price/offer, no history) | priceHistory is not in JSON-LD; check the DOM-text row before concluding |
+| `contains reduced on=true / added on=true`, no blob, no JSON-LD | The history exists only as visible date lines in the DOM ("Added on … / Reduced on …") | DOM-text extraction of at most the two dates (first-listed / last-reduced), or list-only if that is not worth it |
+| No blob, no JSON-LD, all `contains` false (except `application/ld+json` absent too) | The page carries no price history in any observable carrier | **priceHistory is unobtainable on this site as served** — write it into the report and switch the Actor to list-only (drop detail enrichment) or another data source; do not invent one |
+
+**NOT concluded:** priceHistory is *not* yet declared
+unobtainable. The 0.0.9 verdict only kills the `__NEXT_DATA__`
+route; the list payload also carries no history (probe
+fixtures + 0/30 rows), but the detail page's other carriers
+have never been observed. The structure line is the first
+observation. If its verdict is the fourth row, the list-only
+switch is the next round's work — with the evidence quoted,
+not assumed.

@@ -288,6 +288,35 @@ What is NOT verified yet (platform trial must confirm)
   ``_load_real_page``, hard backstop +10s in
   ``_enrich_details_and_push``, stage budget 210s with the
   remaining rows pushed unenriched.
+  Round 10 (2026-11-28): the build 0.0.9 re-trial (three cities,
+  10 rows each, all Succeeded) closed the question round 9 left
+  open — the evidence suffix DID appear this time, on every
+  detail line: HTTP 200, a real property title, html_len
+  400,000–890,000, next_data_substring=false,
+  saw_challenge=false. The detail page is a real, large, priced
+  listing page that genuinely carries no __NEXT_DATA__ tag at
+  all: not a parser miss (the tag literal is absent, not
+  unparseable), not a consent page, not a redirect, not an edge
+  block. What carries the data instead is still UNKNOWN — no
+  real detail HTML exists in any local fixture or report (the
+  probe only ever fetched search pages; a datacenter IP gets
+  Varnish 403), so no second carrier can be named from local
+  evidence and none is guessed into the parser: parsing still
+  reads __NEXT_DATA__ only. Round 10 therefore adds diagnosis
+  only: when a loaded detail page has no __NEXT_DATA__,
+  ``diagnose_detail_page_structure`` logs one
+  ``page-structure`` line — script inventory (id/type/src/len),
+  JSON-LD @type values, the 3 largest inline scripts' JSON
+  kind + top-level keys, and presence of the markers this
+  codebase already names (priceHistory / priceChanges /
+  soldPrice / propertyData) plus framework-generic ones
+  (__next_f, application/ld+json) and the visible "Added on /
+  Reduced on / Price history" date lines. The next trial's
+  structure line decides the fork: a JSON blob whose top keys
+  include a history-shaped list -> parse that carrier; JSON-LD
+  only -> price but no history; visible date lines only -> DOM
+  text, no structured history; none of the above -> the page
+  carries no price history and the Actor should go list-only.
 Rentals are a different search (different URL, weekly prices) and are
 deliberately out of scope for v0.1.0.
 """
@@ -1852,6 +1881,216 @@ def diagnose_detail_page(html_text: str) -> dict:
     return diagnosis
 
 
+# ---------------------------------------------------------------------------
+# Detail-page structure diagnosis (round 10, 2026-11-28)
+# ---------------------------------------------------------------------------
+
+_SCRIPT_TAG_RE = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.S | re.I)
+_SCRIPT_ATTR_RE = re.compile(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+# Caps: the dict keeps at most 50 script entries (a real page has
+# far fewer); the log line shows the first 30, and only the 3
+# largest inline scripts are described. Keeps one detail's
+# structure line to a few KB in the trial log.
+_STRUCTURE_SCRIPT_CAP = 50
+_STRUCTURE_LOG_SCRIPT_CAP = 30
+_STRUCTURE_TOP_KEYS_CAP = 25
+_STRUCTURE_LARGEST_COUNT = 3
+# Substring markers reported present/absent in the raw HTML. Only
+# markers already named in this codebase (PRICE_HISTORY_KEYS /
+# soldPrice / propertyData) plus framework-generic ones: __next_f
+# is the Next.js App Router flight-payload marker and
+# application/ld+json is the generic structured-data script type.
+# No Rightmove-specific key is asserted here — the check only
+# reports presence, so the next trial's log can say which carrier,
+# if any, is actually on the page.
+_STRUCTURE_SUBSTRINGS = (
+    "priceHistory", "priceChanges", "priceChangeHistory",
+    "soldPrice", "propertyData",
+    "__next_f", "application/ld+json",
+)
+# Visible date lines, checked case-insensitively: a detail page
+# that renders its listing history as text shows "Added on" /
+# "Reduced on" dates (the site's own UI wording for first-listed /
+# reduced dates) and possibly a "Price history" heading.
+_STRUCTURE_TEXT_MARKERS = ("price history", "reduced on", "added on")
+
+
+def _json_ld_types(body: str) -> list[str]:
+    """@type values out of one application/ld+json block, or [].
+
+    Handles a bare object, a top-level list, and @graph. Never
+    raises: an unparsable block contributes nothing.
+    """
+    try:
+        parsed = json.loads((body or "").strip())
+    except (ValueError, TypeError):
+        return []
+    types: list[str] = []
+
+    def collect(node):
+        if isinstance(node, dict):
+            value = node.get("@type")
+            if isinstance(value, str) and value:
+                types.append(value)
+            elif isinstance(value, list):
+                types.extend(v for v in value if isinstance(v, str) and v)
+            graph = node.get("@graph")
+            if isinstance(graph, list):
+                for item in graph:
+                    collect(item)
+        elif isinstance(node, list):
+            for item in node:
+                collect(item)
+
+    collect(parsed)
+    return types
+
+
+def _describe_inline_script(body: str, length: int) -> dict:
+    """One inline script, described without dumping its content.
+
+    ``json_kind`` is object / array / not-json; an object (or the
+    first item of an array) contributes its top-level keys — the
+    keys are what the next trial needs to name the carrier, not
+    the blob itself. ``starts_with`` is the first 80 chars of
+    collapsed source (e.g. an assignment target) for blobs that
+    are not JSON at all. Never raises.
+    """
+    stripped = (body or "").strip()
+    desc: dict = {
+        "length": length,
+        "json_kind": "not-json",
+        "json_top_keys": [],
+        "starts_with": " ".join(stripped.split())[:80],
+    }
+    if not stripped[:1] in ("{", "["):
+        return desc
+    try:
+        parsed = json.loads(stripped)
+    except (ValueError, TypeError):
+        return desc
+    if isinstance(parsed, dict):
+        desc["json_kind"] = "object"
+        desc["json_top_keys"] = list(parsed.keys())[:_STRUCTURE_TOP_KEYS_CAP]
+    elif isinstance(parsed, list):
+        desc["json_kind"] = "array"
+        desc["json_len"] = len(parsed)
+        if parsed and isinstance(parsed[0], dict):
+            desc["json_top_keys"] = list(
+                parsed[0].keys())[:_STRUCTURE_TOP_KEYS_CAP]
+    return desc
+
+
+def diagnose_detail_page_structure(html_text: str) -> dict:
+    """What IS on a detail page that carries no __NEXT_DATA__.
+
+    Returns {"script_count", "scripts" ([{"id", "type", "src",
+    "length"}] — src shortened to host+path, max 120 chars),
+    "json_ld_types" (deduplicated @type values),
+    "largest_inline_scripts" ([_describe_inline_script] for the 3
+    largest inline scripts), "contains" ({marker: bool} for
+    _STRUCTURE_SUBSTRINGS + _STRUCTURE_TEXT_MARKERS)}. Pure and
+    never raising: an empty / malformed page yields empty lists
+    and all-False markers. Diagnosis only — it never feeds the
+    parser, so it cannot invent a data source: the parser still
+    reads __NEXT_DATA__ and nothing else.
+    """
+    structure: dict = {
+        "script_count": 0,
+        "scripts": [],
+        "json_ld_types": [],
+        "largest_inline_scripts": [],
+        "contains": {},
+    }
+    text = html_text or ""
+    low = text.lower()
+    for marker in _STRUCTURE_SUBSTRINGS:
+        structure["contains"][marker] = marker in text
+    for marker in _STRUCTURE_TEXT_MARKERS:
+        structure["contains"][marker] = marker in low
+    try:
+        tags = list(_SCRIPT_TAG_RE.finditer(text))
+    except Exception:  # noqa: BLE001 - a hostile page must not break diagnosis
+        tags = []
+    structure["script_count"] = len(tags)
+    inline: list[tuple[int, str]] = []
+    for match in tags[:_STRUCTURE_SCRIPT_CAP]:
+        attrs_raw, body = match.group(1) or "", match.group(2) or ""
+        attrs: dict[str, str] = {}
+        for attr in _SCRIPT_ATTR_RE.finditer(attrs_raw):
+            attrs[attr.group(1).lower()] = (
+                attr.group(2) if attr.group(2) is not None else attr.group(3)
+            )
+        src = attrs.get("src") or ""
+        src_short = ""
+        if src:
+            parsed_src = urlparse(src)
+            src_short = (parsed_src.netloc + parsed_src.path)[:120] or src[:120]
+        structure["scripts"].append({
+            "id": attrs.get("id") or "",
+            "type": attrs.get("type") or "",
+            "src": src_short,
+            "length": len(body),
+        })
+        if not src:
+            inline.append((len(body), body))
+        if (attrs.get("type") or "").lower() == "application/ld+json":
+            structure["json_ld_types"].extend(_json_ld_types(body))
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for value in structure["json_ld_types"]:
+        if value not in seen:
+            seen.add(value)
+            deduped.append(value)
+    structure["json_ld_types"] = deduped
+    inline.sort(key=lambda item: item[0], reverse=True)
+    for length, body in inline[:_STRUCTURE_LARGEST_COUNT]:
+        structure["largest_inline_scripts"].append(
+            _describe_inline_script(body, length))
+    return structure
+
+
+def _format_detail_structure_log(item_id, structure: dict) -> str:
+    """One page-structure line for the trial log.
+
+    ``detail <id>: page-structure scripts=N [id/type/src/len …]
+    json_ld_types=[…] largest=[len=… <kind> keys=[…] …]
+    contains={marker=bool, …}``. The script list is capped so the
+    line stays a few KB; the returned dict (not the line) holds
+    the full inventory for tests.
+    """
+    parts: list[str] = []
+    for entry in structure["scripts"][:_STRUCTURE_LOG_SCRIPT_CAP]:
+        label = entry["id"] or entry["src"] or "inline"
+        bits = [label]
+        if entry["type"]:
+            bits.append(f"type={entry['type']}")
+        bits.append(f"len={entry['length']}")
+        parts.append(" ".join(bits))
+    largest_bits: list[str] = []
+    for desc in structure["largest_inline_scripts"]:
+        bit = f"len={desc['length']} {desc['json_kind']}"
+        if desc.get("json_top_keys"):
+            bit += f" keys={desc['json_top_keys']}"
+        if desc["json_kind"] == "array":
+            bit += f" n={desc.get('json_len', 0)}"
+        largest_bits.append(bit)
+    contains = ", ".join(
+        f"{key}={str(value).lower()}"
+        for key, value in structure["contains"].items()
+    )
+    line = (
+        f"detail {item_id}: page-structure "
+        f"scripts={structure['script_count']}"
+    )
+    if parts:
+        line += f" [{'; '.join(parts)}]"
+    line += f" json_ld_types={structure['json_ld_types']}"
+    line += f" largest=[{'; '.join(largest_bits)}]"
+    line += f" contains={{{contains}}}"
+    return line
+
+
 def _failed_detail_diagnosis(html_length: int = 0) -> dict:
     """Diagnosis shape for a detail page that never loaded.
 
@@ -2099,6 +2338,16 @@ async def _enrich_details_and_push(
             log(_format_detail_log(item["id"], outcome, diagnosis)
                 + " " + _detail_evidence_suffix(
                     http_status, title, html_text, saw_challenge))
+            if outcome == DETAIL_OUTCOME_NO_NEXT_DATA:
+                # Round 10: the build 0.0.9 trial proved the page is
+                # real (HTTP 200, property title, 400–890 KB) yet
+                # carries no __NEXT_DATA__ at all — so log what IS
+                # on the page (script inventory, JSON-LD types,
+                # largest inline blobs' top keys, known-marker
+                # presence). Diagnosis only: the parser still reads
+                # __NEXT_DATA__ and nothing else.
+                log(_format_detail_structure_log(
+                    item["id"], diagnose_detail_page_structure(html_text)))
         elif _challenge_present(html_text, title):
             counts["challenged"] += 1
             diagnosis = diagnose_detail_page(html_text)
@@ -2118,6 +2367,11 @@ async def _enrich_details_and_push(
                 "keeping list data) "
                 + _detail_evidence_suffix(
                     http_status, title, html_text, saw_challenge))
+            # Round 10: same structure line as the loaded branch —
+            # this page also carries no data tag, so what IS on it
+            # is the evidence the next trial needs.
+            log(_format_detail_structure_log(
+                item["id"], diagnose_detail_page_structure(html_text)))
         await push(item)
         # Round 9: one "pushed <id>" line per pushed row, so the
         # next trial's log proves streaming push directly — the

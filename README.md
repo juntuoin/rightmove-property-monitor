@@ -98,6 +98,12 @@ v0.1.0 不做。
   与“页面根本没有数据标签”；`_NEXT_DATA_RE` 改为属性顺序容忍
   （`type` 在 `id` 前的 script 标签也能解析）。每推一行记一条
   `pushed <id>`，日志里的 pushed 行数须等于行数（流式推送的直接证据；
+  0.0.9 复试已确认：后缀每次都出现，`next_data_substring=false`、
+  html 40–89 万字节——详情页是真实大页面、但确实没有
+  `__NEXT_DATA__` 标签）。Round 10 无 `__NEXT_DATA__` 的详情再多记
+  一行 `page-structure`（script 清单、JSON-LD 类型、最大内联脚本的
+  顶层键、已知标记有无），用来定位数据到底在哪个载体里；解析本身
+  仍只读 `__NEXT_DATA__`，不猜新载体。
   预算耗尽后补推的标 `(unenriched: stage budget exhausted)`）。
   详情解析另加递归回退：价格历史不在候选键路径下时，全文搜
   `__NEXT_DATA__` 里任何能归一化出带价条目的 history 列表。
