@@ -194,7 +194,23 @@ key 恒在、值可能为 null 或空数组。
     不要直接调 `/api/_search`。住宅代理失败时不用重建：输入
     `apifyProxyGroups` 改成 `["UNBLOCKER"]` 再跑。
 
-## 8. 如何在 Apify 上运行
+## 8. 如何运行（How to Run）
+
+三步跑起来：
+
+1. **填输入：** `location` 填区域名（如 `London`；14 个内置映射城市直接解析，不走 typeahead），或直接填 `locationIdentifier`（如 `REGION^87490`）。再加筛选：`bedroomsMin`、`priceMin` / `priceMax`、`propertyType`、`sortBy`（`6` 最新、`10` 价升、`11` 价降，映射未实页核实）。代理不用填：默认住宅组 GB 出口。
+2. **点运行：** Console → 本 Actor → 点 Start。5 条约 1 分钟；日志里应只有搜索页行（`Page N: M listings`、`pushed <id>`），没有任何详情页加载行——这是 list-only 定稿的正确表现（`priceHistory` 恒为 `[]`、`originalPrice` 恒为 null，不是失败）。
+3. **排定时：** 下面配方照抄，打开 `onlyNew` 只收新房源与变价。
+
+### 定时配方（Monitoring recipe）
+
+每天早上盯 London 新房源与降价，只推有变化的：
+
+- Input: `location: "London"`, `bedroomsMin: 2`, `priceMin: 300000`, `priceMax: 600000`, `sortBy: "6"`, `maxItems: 50`, `onlyNew: true`, `webhookUrl: <你的接收端>`。
+- Schedule: 每天 09:00（Console → Actor → Schedules）。
+- Result: webhook 每轮只收到新房源与变价房源（全量字段、不限条数）；Slack / Telegram 只推 id、标题、链接、状态四字段（状态词英文 `— NEW` / `— Price changed`，超长拆多条）。
+
+## 9. 如何在 Apify 上运行
 
 1. **打开 Actor：** Apify Console → Rightmove Property Monitor（Actor
    `oziyc6hE8fHyFJFxA`）→ 点 Start / Try it。
@@ -215,7 +231,7 @@ key 恒在、值可能为 null 或空数组。
    直接调 API 取。`priceHistory` 恒为 `[]`、`originalPrice` 恒为
    null——预期内，不是失败。
 
-## 9. 定时与自动化
+## 10. 定时与自动化
 
 - **定时：** Console → Schedules → Create schedule → 选本 Actor →
   Cron（如每天 09:00）→ 填好保存的输入 → Save。定时跑建议把
@@ -239,7 +255,7 @@ key 恒在、值可能为 null 或空数组。
   发；各渠道独立，通知失败不影响主流程；`resetState` 开一次即清空
   重记。
 
-## 10. 性能
+## 11. 性能
 
 | 规模 | 条数 | 耗时 | 费用 | 口径 |
 |---|---|---|---|---|
@@ -251,7 +267,7 @@ key 恒在、值可能为 null 或空数组。
 薄——线性外推是保守上限，实际值偏向边际速率一档。Run 超时 300 秒按
 边际速率够用。费用按平台实际账单为准，上表为实测与推算。
 
-## 11. 合规与伦理
+## 12. 合规与伦理
 
 - **只采公开数据：** Rightmove 公开搜索页，不登录、不绕过账号墙，不
   碰任何需要身份验证的内容。
@@ -263,7 +279,7 @@ key 恒在、值可能为 null 或空数组。
 - **反滥用：** 默认请求延迟 300 毫秒、每页轮询有上限；不要用高频大
   并发刷站；`maxItems` 按需设，不要全站拉取。
 
-## 12. 支持
+## 13. 支持
 
 有问题去 GitHub 仓库 Issues tab（`juntuoin/rightmove-property-monitor`
 → Issues）提问，附上已脱敏的输入（去掉 webhook URL、bot token、
