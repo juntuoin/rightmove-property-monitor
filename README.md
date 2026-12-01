@@ -202,7 +202,7 @@ key 恒在、值可能为 null 或空数组。
 2. **点运行：** Console → 本 Actor → 点 Start。5 条约 1 分钟；日志里应只有搜索页行（`Page N: M listings`、`pushed <id>`），没有任何详情页加载行——这是 list-only 定稿的正确表现（`priceHistory` 恒为 `[]`、`originalPrice` 恒为 null，不是失败）。
 3. **排定时：** 下面配方照抄，打开 `onlyNew` 只收新房源与变价。
 
-### 定时配方（Monitoring recipe）
+### 监控配方（照抄即用）
 
 每天早上盯 London 新房源与降价，只推有变化的：
 
