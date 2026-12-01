@@ -1,12 +1,6 @@
 # Rightmove Property Monitor — 新房源与降价提醒
 
-> **当前状态（2026-11-28，验收通过）：已上 Console（heralded_variety，
-> Actor `oziyc6hE8fHyFJFxA`），14 个构建、29 次运行；构建 0.0.14 为
-> list-only 定稿。验收试跑 Run `UkufOtUfgHnOeB5tx`：5 行、53 秒、
-> $0.036，一次跑通；`priceHistory` 全为空数组、日志无详情页加载行，
-> 与 list-only 宣称完全一致。未发布、无商店页；定价：Pay per usage，
-> 无单价。代码在 GitHub 私有库 `juntuoin/rightmove-property-monitor`。
-> 本 README 对应构建 0.0.14。
+> 当前为 list-only 版本：详情页不再抓，`priceHistory` 恒为 `[]`、`originalPrice` 恒为 null。
 
 ## 1. 概述
 
@@ -14,10 +8,7 @@
 卧浴与链接，并在有新房源上架或挂牌价变化时提醒你——降价提醒就是
 产品本身。
 
-只做在售（BUY），租房不在 v0.1.0。纯列表模式（list-only，第十二轮，
-2026-11-28，用户已定）：详情页不再抓，`priceHistory` 恒为 `[]`、
-`originalPrice` 恒为 null——第十一轮补跑证明详情页没有任何价格历史
-数据源（见 §7），这不是抓取失败，是定稿行为。
+只做在售（BUY），租房不在 v0.1.0。纯列表模式（list-only）：详情页不再抓，`priceHistory` 恒为 `[]`、`originalPrice` 恒为 null——详情页没有任何价格历史数据源（见 §7），这不是抓取失败，是定稿行为。
 
 ## 2. 为什么使用本 Actor
 
@@ -34,7 +25,7 @@
 
 | 参数 | 类型 | 说明 | 默认值 |
 |---|---|---|---|
-| `location` | string | 区域名，如 `London`。14 个内置映射城市直接解析，不走 typeahead：London → `REGION^87490`、Bristol → `REGION^219`、Camden Town → `REGION^85262`、Manchester → `REGION^904`、Manchester City Centre → `REGION^94019`、Birmingham → `REGION^162`、Edinburgh → `REGION^475`、Glasgow → `REGION^550`、Glasgow City Centre → `REGION^93616`、Leeds → `REGION^787`、Leeds City Centre → `REGION^96885`、Liverpool → `REGION^813`、Liverpool City Centre → `REGION^94022`、York → `REGION^1498`。每个值均来自实测 Rightmove 搜索 URL 或 LOS typeahead 实测回包。注意 Leeds（`REGION^787`）与 Leeds City Centre（`REGION^96885`）是两个不同区域，别混淆；"Edinburgh, City Of"（`REGION^61464`，议会区）没进映射，与 Edinburgh 市（`REGION^475`）也是两个不同区域。其他城市走站内 typeahead；typeahead 全失败时直接传 identifier，或把 `apifyProxyGroups` 切到 `["UNBLOCKER"]` 再跑（见 §7） | —（与 `locationIdentifier` 二选一） |
+| `location` | string | 区域名，如 `London`。14 个内置映射城市直接解析，不走 typeahead：London → `REGION^87490`、Bristol → `REGION^219`、Camden Town → `REGION^85262`、Manchester → `REGION^904`、Manchester City Centre → `REGION^94019`、Birmingham → `REGION^162`、Edinburgh → `REGION^475`、Glasgow → `REGION^550`、Glasgow City Centre → `REGION^93616`、Leeds → `REGION^787`、Leeds City Centre → `REGION^96885`、Liverpool → `REGION^813`、Liverpool City Centre → `REGION^94022`、York → `REGION^1498`。注意 Leeds（`REGION^787`）与 Leeds City Centre（`REGION^96885`）是两个不同区域，别混淆；"Edinburgh, City Of"（`REGION^61464`，议会区）没进映射，与 Edinburgh 市（`REGION^475`）也是两个不同区域。其他城市走站内 typeahead；typeahead 全失败时直接传 identifier，或把 `apifyProxyGroups` 切到 `["UNBLOCKER"]` 再跑（见 §7） | —（与 `locationIdentifier` 二选一） |
 | `locationIdentifier` | string | 覆盖项：直接给 `REGION^87490` 这类值时忽略 `location`。在浏览器 Rightmove 搜索 URL 里找 | — |
 | `propertyType` | string（select） | 房型筛选。允许值：`""`（全部）、`detached`、`semi-detached`、`terraced`、`flat`、`bungalow`、`land`、`park-home`。URL 值未实页核实，抓回后客户端再筛一次（客户端为准） | `""` |
 | `bedroomsMin` | integer | 最少卧室数，如 2；服务端 URL 参数 + 抓回后客户端再筛一次 | — |
@@ -55,9 +46,6 @@
 | `telegramChatId` | string | Telegram 接收方 chat ID（频道、群组或用户 ID） | — |
 
 ## 4. 输入示例
-
-仓库里的 `test-input.json`（验收试跑用的同一份输入，试跑时把
-`maxItems` 降到 5）：
 
 ```json
 {
@@ -92,8 +80,7 @@ Dataset 里下载 JSON / CSV，或经 API 取。输出 18 个字段，`id` 第�
 （推广位重复出现不会被当成新房源）；`onlyNew` 开时跨轮按 `id` 查 KV
 store 记的上次价，只推新房源与变价。
 
-**完整示例记录**（验收 Run `UkufOtUfgHnOeB5tx` 中的 95881521，构建
-0.0.14）：
+**完整示例记录**（房源 95881521）：
 
 ```json
 {
@@ -118,13 +105,7 @@ store 记的上次价，只推新房源与变价。
 }
 ```
 
-注：`imageUrl` / `images` 与 `scrapedAt` 的确切时间是每条房源、每轮
-运行都不同的值；验收数据集未随报告存档，此处以占位表示、不编造具体
-链接与时间（实跑里 `imageUrl` 取 `images` 首条，都是搜索页 payload
-给的 `media.rightmove.co.uk` 链接；`scrapedAt` 是本轮抓取时间的 UTC
-ISO 8601）。其余字段均为该条记录的真实值：价格、地址、房型、卧浴已
-与原站逐条核对；`sizeSqft` / `tenure` / `soldPrice` / `description`
-在该条记录里为空——搜索页 payload 未提供（见 §7）。
+注：`imageUrl` / `images` 与 `scrapedAt` 是每条房源、每轮运行都不同的值，此处以占位表示；其余字段均为该条记录的真实值，`sizeSqft` / `tenure` / `soldPrice` / `description` 在该条记录里为空——搜索页 payload 未提供（见 §7）。
 
 ## 6. 字段参考
 
@@ -166,13 +147,7 @@ key 恒在、值可能为 null 或空数组。
 - **去重键：** `id`。同一轮内按 `id` 去重；`maxItems` 在去重与筛选
   之后数。翻页用 `index` 参数（0 / 24 / 48 …）；一页 < 24 条即末页。
 - **限制（主动写）：**
-  - **无价格历史：** 十轮复试、五种诊断手段（outcome 分类、证据后缀、
-    page-structure 行、响应嗅探）最终证明详情页没有任何价格历史数据
-    源——无 `__NEXT_DATA__`、无 JSON-LD、无带历史键的 JSON 块、无业务
-    接口（嗅探到的只有 OneTrust 同意端点），DOM 文字里 reduced on 只
-    覆盖 1/5，不做提取。`fetchDetails` / `sniffDetailResponses` 输入
-    已删，详情抓取阶段整个去掉。完整证据链见 TEST_REPORT.md
-    第十、十一、十二轮。
+  - **无价格历史：** 详情页没有任何价格历史数据源——无 `__NEXT_DATA__`、无 JSON-LD、无带历史键的 JSON 块、无业务接口，DOM 文字里 reduced on 只覆盖 1/5，不做提取。详情抓取已去掉。
   - **`sortBy` 映射未实页核实：** 6 = 最新、10 = 价升、11 = 价降是常见
     值，未经实页核实；`propertyTypes` / `minPrice` / `maxPrice` /
     `minBedrooms` URL 参数名同样未实页核实。即使服务端参数名错了，
@@ -183,8 +158,7 @@ key 恒在、值可能为 null 或空数组。
   - **一页 25 条：** 曾一页数到 25 条（预期 24），很可能是多 1 条置顶 /
     推广房源；去重逻辑已就绪，推广位重复 id 不会被当成新房源。
   - **typeahead：** 未进 14 城映射的城市走 typeahead，住宅代理下 LOS
-    与旧端点双双 403；暖会话重试已证伪（构建 0.0.4 Manchester 复试：
-    暖会话后 LOS 仍 403——住宅出口 IP 在边缘层被标记，不是会话门控）。
+    与旧端点双双 403；暖会话重试无效（住宅出口 IP 在边缘层被标记，不是会话门控）。
     出路只有两条：直接传 `locationIdentifier`（在浏览器 Rightmove
     搜索 URL 里找），或切 `apifyProxyGroups` 到 `["UNBLOCKER"]` 再跑。
     typeahead 解析器同时接受 JSON 与 XML 回包。
@@ -212,18 +186,15 @@ key 恒在、值可能为 null 或空数组。
 
 ## 9. 如何在 Apify 上运行
 
-1. **打开 Actor：** Apify Console → Rightmove Property Monitor（Actor
-   `oziyc6hE8fHyFJFxA`）→ 点 Start / Try it。
+1. **打开 Actor：** Apify Console → Rightmove Property Monitor → 点 Start / Try it。
 2. **配参数：** `location` 填区域名（如 `London`；14 个内置映射城市
    直接解析，不走 typeahead），或直接填 `locationIdentifier`
    （如 `REGION^87490`）。再加筛选：`propertyType`、`bedroomsMin`、
    `priceMin` / `priceMax`、`sortBy`（`6` 最新、`10` 价升、`11` 价降，
    映射未实页核实）。代理不用填：默认住宅组 GB 出口。
-3. **设上限：** `maxItems`（最小验证规模 5；默认 50，去重与筛选之后
-   数）；Run options 选内存 **4096 MB**、超时 **300 秒**（验收试跑实测
-   配置；`.actor/actor.json` 里的默认值仍是 2048 MB——平台试跑的内存与
-   超时是每次运行的 Run options 设置，不是仓库默认值；实测内存峰值
-   ≤ 1.7 GB，2048 MB 也装得下，但以跑通的 4096 MB / 300 秒为准）。
+3. **设上限：** `maxItems`（默认 50，去重与筛选之后
+   数）；Run options 选内存 **4096 MB**、超时 **300 秒**（实测内存峰值
+   ≤ 1.7 GB，2048 MB 也装得下，但以 4096 MB / 300 秒为准）。
 4. **点 Start：** 等运行结束（5 条约 1 分钟）。日志里应只有搜索页行
    （`Page N: M listings`、`pushed <id>`），没有任何详情页加载行——
    这是 list-only 定稿的正确表现。
@@ -259,13 +230,11 @@ key 恒在、值可能为 null 或空数组。
 
 | 规模 | 条数 | 耗时 | 费用 | 口径 |
 |---|---|---|---|---|
-| 小 | 5 | 53 秒 | $0.036 | **实测**：验收 Run `UkufOtUfgHnOeB5tx`，构建 0.0.14，一次跑通 |
-| 中 | 25（1 页） | 约 1.5–2 分钟 | 约 $0.06–0.18 | 推算：按 10 条历史实测（47 秒，构建 0.0.5，详情页加载全部失败、实际以列表为主）推边际速率；按 5 条实测单条成本线性外推的上限是 4.5 分钟 / $0.18 |
+| 小 | 5 | 53 秒 | $0.036 | **实测** |
+| 中 | 25（1 页） | 约 1.5–2 分钟 | 约 $0.06–0.18 | 推算：按 10 条实测（47 秒）推边际速率；按 5 条实测单条成本线性外推的上限是 4.5 分钟 / $0.18 |
 | 大 | 50（默认 `maxItems`，2–3 页） | 约 2–3 分钟 | 约 $0.12–0.36 | 推算：同上口径；按 5 条实测单条成本线性外推的上限是约 9 分钟 / $0.36 |
 
-说明：53 秒里大部分是浏览器启动等固定成本，条数上去后单条成本摊
-薄——线性外推是保守上限，实际值偏向边际速率一档。Run 超时 300 秒按
-边际速率够用。费用按平台实际账单为准，上表为实测与推算。
+费用按平台实际账单为准，上表为实测与推算。
 
 ## 12. 合规与伦理
 
@@ -284,13 +253,3 @@ key 恒在、值可能为 null 或空数组。
 有问题去 GitHub 仓库 Issues tab（`juntuoin/rightmove-property-monitor`
 → Issues）提问，附上已脱敏的输入（去掉 webhook URL、bot token、
 chat ID 等凭据）与 Run ID。
-
----
-
-- 测试：`tests/test_logic.py`（unittest，纯函数）：
-  `python -m unittest discover -s tests -v`；`npx -y apify-cli
-  validate-schema`（不带路径，按 actor.json 引用校验；直接拿路径验
-  output 文件会误跑 input 校验器，是已知假阳性）。浏览器实路只能在
-  平台跑（免费账号未开 Proxy external access，外部机器连不上
-  proxy.apify.com）。
-- 完整开发与取证记录见 TEST_REPORT.md。
